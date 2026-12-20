@@ -4,7 +4,7 @@ Classifies non-MST edges as apparent or non-apparent by performing CSR
 merge-intersection on vertex neighbor lists. An edge e=(u,v) with rank r_e
 is apparent if there exists a common neighbor w with rank(u,w) < r_e AND
 rank(v,w) < r_e (meaning the triangle (u,v,w) has max-edge-rank == r_e
-and e is its oldest face).
+and e is its latest facet).
 
 Architecture:
   - Vectorized Triton kernel: BLOCK_E edges per program for full warp
@@ -12,7 +12,7 @@ Architecture:
   - Pure masking pattern: no break/continue, bounded for-loop
   - Outputs: is_apparent (bool) + pivot_colex (triangle colex for apparent)
   - CPU fallback via Numba for non-CUDA inputs
-  - False negatives safe (MAX_DEGREE truncation), false positives impossible
+  - Exact witness mode uses uncapped CPU scans above the GPU degree limit
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ except ImportError:
 @njit(cache=True)
 def _numba_apparent_scan(
     edge_i, edge_j, nonmst_ranks, adj_ptr, adj_idx, adj_rank,
+    return_witness=False,
 ):
     """CPU Numba: classify all non-MST edges as apparent or not.
 
@@ -65,6 +66,9 @@ def _numba_apparent_scan(
                 r_vw = adj_rank[iv]
                 if r_uw < r_e and r_vw < r_e:
                     is_apparent[ki] = 1
+                    if return_witness:
+                        pivot_colex[ki] = nu
+                        break
                     # Compute colex of triangle (sorted a < b < c)
                     w = nu
                     a, b, c = u, v, w
@@ -108,6 +112,7 @@ if _HAS_TRITON:
         K,
         BLOCK_E: tl.constexpr,
         MAX_DEGREE: tl.constexpr,
+        RETURN_WITNESS: tl.constexpr,
     ):
         """Classify BLOCK_E non-MST edges per program as apparent or not.
 
@@ -186,6 +191,8 @@ if _HAS_TRITON:
             + a64
         )
 
+        if RETURN_WITNESS:
+            piv_colex = pivot_w.to(tl.int64)
         tl.store(is_apparent_ptr + edge_offs, found, mask=active_edge)
         tl.store(pivot_colex_ptr + edge_offs, piv_colex, mask=active_edge)
 
@@ -206,6 +213,7 @@ def apparent_pair_scan(
     adj_idx: Tensor,
     adj_rank: Tensor,
     max_degree: int,
+    *, return_witness: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Classify non-MST edges as apparent pairs via CSR intersection.
 
@@ -224,6 +232,8 @@ def apparent_pair_scan(
     adj_idx : (2E,) int32 -- CSR neighbor indices (sorted per vertex)
     adj_rank : (2E,) int32 -- CSR edge ranks
     max_degree : int -- maximum vertex degree in the graph
+    return_witness : bool -- return the third vertex instead of triangle colex.
+        This exact query falls back to an uncapped CPU scan at high degree.
 
     Returns
     -------
@@ -236,6 +246,7 @@ def apparent_pair_scan(
         _HAS_TRITON
         and device.type == 'cuda'
         and torch.cuda.is_available()
+        and (not return_witness or max_degree <= _MAX_DEGREE_CAP)
     )
 
     if K == 0:
@@ -247,18 +258,18 @@ def apparent_pair_scan(
     if use_gpu:
         return _triton_apparent_scan(
             edge_i, edge_j, nonmst_ranks,
-            adj_ptr, adj_idx, adj_rank, max_degree,
+            adj_ptr, adj_idx, adj_rank, max_degree, return_witness,
         )
     else:
         return _cpu_apparent_scan(
             edge_i, edge_j, nonmst_ranks,
-            adj_ptr, adj_idx, adj_rank,
+            adj_ptr, adj_idx, adj_rank, return_witness,
         )
 
 
 def _triton_apparent_scan(
     edge_i, edge_j, nonmst_ranks,
-    adj_ptr, adj_idx, adj_rank, max_degree,
+    adj_ptr, adj_idx, adj_rank, max_degree, return_witness=False,
 ):
     """GPU path: Triton vectorized apparent pair scan."""
     K = nonmst_ranks.shape[0]
@@ -286,7 +297,7 @@ def _triton_apparent_scan(
         is_apparent, pivot_colex,
         K,
         BLOCK_E=_BLOCK_E,
-        MAX_DEGREE=md,
+        MAX_DEGREE=md, RETURN_WITNESS=return_witness,
     )
 
     return is_apparent, pivot_colex
@@ -294,7 +305,7 @@ def _triton_apparent_scan(
 
 def _cpu_apparent_scan(
     edge_i, edge_j, nonmst_ranks,
-    adj_ptr, adj_idx, adj_rank,
+    adj_ptr, adj_idx, adj_rank, return_witness=False,
 ):
     """CPU path: Numba apparent pair scan."""
     device = edge_i.device
@@ -305,7 +316,9 @@ def _cpu_apparent_scan(
     idx = adj_idx.cpu().to(torch.int32).numpy()
     rank = adj_rank.cpu().to(torch.int32).numpy()
 
-    is_app, piv_colex = _numba_apparent_scan(ei, ej, nm, ptr, idx, rank)
+    is_app, piv_colex = _numba_apparent_scan(
+        ei, ej, nm, ptr, idx, rank, return_witness,
+    )
 
     return (
         torch.from_numpy(is_app).to(device),

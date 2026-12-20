@@ -162,7 +162,7 @@ def test_complete_pair_query_raises_if_pivot_pool_is_full(monkeypatch, capacity,
         rips_persistence_pairs(cloud, 1.5)
 
 
-def test_wrapper_and_unsupported_dimension():
+def test_wrapper_and_h2():
     cloud = torch.tensor(SQUARE, dtype=torch.float32)
     complex_ = RipsComplex(cloud, 1.5)
     for method, query in [
@@ -170,8 +170,7 @@ def test_wrapper_and_unsupported_dimension():
         (complex_.apparent_pairs, rips_apparent_pairs),
     ]:
         assert list(map(_rows, method(0))) == list(map(_rows, query(cloud, 1.5, 0)))
-        with pytest.raises(NotImplementedError, match="H0 and H1"):
-            method(2)
+        assert list(map(_rows, method(2))) == list(map(_rows, query(cloud, 1.5, 2)))
 
 
 def test_giotto_h2_diagram():

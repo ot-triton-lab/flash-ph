@@ -1,7 +1,7 @@
 """Public API for Vietoris-Rips persistent homology (H0 + H1 + H2).
 
 Pipeline:
-- GPU (CUDA): block-sparse edge enumeration -> Boruvka MST (H0)
+- GPU (CUDA): tiled edge enumeration -> Boruvka MST (H0)
 - H1 only (max_dim=1): GPU-native reduction (Triton apparent pairs +
   triangle enumeration + Numba residual reduction)
 - H1+H2 (max_dim=2): GPU edges -> COO sparse distance matrix ->
@@ -32,6 +32,13 @@ class SimplexPairs(NamedTuple):
 
     birth_vertices: Tensor
     death_vertices: Tensor
+
+    def as_dict(self) -> dict[tuple[int, ...], tuple[int, ...] | None]:
+        """Copy to a Python lookup. A present key with value None is essential."""
+        return {
+            tuple(b): None if d[0] == -1 else tuple(d)
+            for b, d in zip(self.birth_vertices.tolist(), self.death_vertices.tolist())
+        }
 
 
 def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
@@ -229,18 +236,17 @@ def rips_persistence(
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:
-    if max_dim == 2:
-        raise NotImplementedError("Simplex pairs are available for H0 and H1")
     points = _prepare_rips_points(points, max_edge_length, max_dim)
     return rips_filtration(points, max_edge_length)
 
 
+@torch.no_grad()
 def rips_persistence_pairs(
     points, max_edge_length: float, max_dim: int = 1,
 ) -> list[SimplexPairs]:
     """Return simplex pairs by dimension, including zero-length pairs.
 
-    Uses the native reduction on CPU or CUDA for max_dim 0 or 1. Rows
+    H0/H1 use the native reducer. H2 streams tetrahedra on CPU. Rows
     are ordered by birth rank within the dimension. Vertices have input
     row order. Edges use the filtration's stable (squared distance,
     low 32 bits of colex) sort. Triangles use (max edge rank, colex).
@@ -259,16 +265,21 @@ def rips_persistence_pairs(
     deaths = _mst_persistence_deaths(mst_edges, filt.n)
     births = torch.arange(filt.n, dtype=torch.int32, device=device)
     result = [SimplexPairs(births[:, None], torch.from_numpy(deaths).to(device))]
-    if max_dim == 1:
+    if max_dim >= 1:
         from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
 
         result.append(rips_h1_gpu_native(
             filt, filt.n, mst_idx, max_edge_length, device,
             backend="gpu", return_all_pairs=True,
         ))
+    if max_dim == 2:
+        from flash_ph.decomposition import _h2_pairs
+
+        result.append(_h2_pairs(filt, result[1]))
     return result
 
 
+@torch.no_grad()
 def rips_apparent_pairs(
     points, max_edge_length: float, max_dim: int = 1,
 ) -> list[SimplexPairs]:
@@ -293,8 +304,12 @@ def rips_apparent_pairs(
         vertices[apparent].to(torch.int32)[:, None],
         _edge_vertices(filt, ranks[apparent]),
     )]
-    if max_dim == 1:
+    if max_dim >= 1:
         from flash_ph.reduce_h1_gpu import _h1_apparent_pairs
 
         result.append(_h1_apparent_pairs(filt))
+    if max_dim == 2:
+        from flash_ph.decomposition import _h2_pairs
+
+        result.append(_h2_pairs(filt))
     return result

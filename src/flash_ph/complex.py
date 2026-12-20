@@ -7,6 +7,7 @@ import torch
 from flash_ph.persistence import (
     SimplexPairs, rips_apparent_pairs, rips_persistence, rips_persistence_pairs,
 )
+from flash_ph.decomposition import RipsDecomposition, rips_decomposition
 
 
 class RipsComplex:
@@ -84,8 +85,17 @@ class RipsComplex:
         result.sort(key=lambda x: (x[0], x[1][0], x[1][1]))
         return result
 
+    def decomposition(
+        self, max_dim: int = 1, *, max_simplices: int = 100_000, max_nnz: int = 5_000_000,
+    ) -> RipsDecomposition:
+        """Compute the sparse F2 boundary decomposition on CPU, without caching."""
+        return rips_decomposition(
+            self._points, self._max_edge_length, max_dim,
+            max_simplices=max_simplices, max_nnz=max_nnz,
+        )
+
     def persistence_pairs(self, max_dim: int = 1) -> list[SimplexPairs]:
-        """Compute simplex pairs for H0 or H0 and H1 with the native backend."""
+        """Compute simplex pairs through the requested dimension (0, 1 or 2)."""
         return rips_persistence_pairs(self._points, self._max_edge_length, max_dim)
 
     def apparent_pairs(self, max_dim: int = 1) -> list[SimplexPairs]:

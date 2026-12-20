@@ -32,10 +32,9 @@ def _pack_sort_key(dist_sq: Tensor, edge_i: Tensor, edge_j: Tensor) -> Tensor:
 
     Colex index for edge (i, j) with i < j: j*(j-1)//2 + i.
 
-    Note: colex is truncated to 32 bits (``& 0xFFFFFFFF``). For n > ~65K
-    the colex index overflows 32 bits, but this only affects tie-breaking
-    order among equal-distance edges and does not affect correctness of
-    the persistence computation.
+    Colex is truncated to 32 bits (``& 0xFFFFFFFF``). Starting at 92,683
+    vertices this can change simplex identities among equal-length edges.
+    Intervals are invariant under valid refinements of tied values.
     """
     # Float bits: reinterpret float32 as uint32
     dist_bits = dist_sq.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
@@ -98,11 +97,12 @@ def _build_vertex_csr(
 def rips_filtration(
     points: Tensor,
     max_edge_length: float,
+    *, max_edges: int | None = None,
 ) -> RipsFiltration:
     """Construct a Vietoris-Rips filtration on GPU.
 
     Uses direct Triton 2D-grid edge enumeration kernel on CUDA,
-    falls back to torch.cdist on CPU.
+    falls back to direct squared distances on CPU.
 
     Parameters
     ----------
@@ -110,6 +110,8 @@ def rips_filtration(
         Point cloud coordinates (any d >= 1).
     max_edge_length : float
         Maximum edge length (strict < inequality). Must keep graph sparse.
+    max_edges : int, optional
+        Edge budget for callers with a bounded simplex count.
 
     Returns
     -------
@@ -156,14 +158,17 @@ def rips_filtration(
 
         lo_ij, hi_ij, dist_sq = direct_edge_enumerate(
             points.float().contiguous(), n, threshold_sq, _BLOCK_SIZE,
+            max_edges=max_edges,
         )
     else:
         # CPU fallback on unsorted points
         lo_ij, hi_ij, dist_sq = _cpu_edge_enumerate(
-            points.float(), n, threshold_sq,
+            points.float(), n, threshold_sq, max_edges=max_edges,
         )
 
     E = lo_ij.shape[0]
+    if 2 * E > torch.iinfo(torch.int32).max:
+        raise OverflowError("Rips adjacency offsets exceed int32")
 
     if E == 0:
         empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
@@ -219,15 +224,29 @@ def rips_filtration(
 
 
 def _cpu_edge_enumerate(
-    pts: Tensor, n: int, threshold_sq: float
+    pts: Tensor, n: int, threshold_sq: float, *, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """CPU fallback: brute-force pairwise edge enumeration."""
-    device = pts.device
-    # Pairwise squared distances
-    dists_sq = torch.cdist(pts, pts, p=2.0).pow(2)
-    # Upper triangle, strict < threshold
-    mask = torch.triu(torch.ones(n, n, dtype=torch.bool, device=device), diagonal=1)
-    mask = mask & (dists_sq < threshold_sq)
-    ii, jj = mask.nonzero(as_tuple=True)
-    dsq = dists_sq[ii, jj]
-    return ii.to(torch.int32), jj.to(torch.int32), dsq.float()
+    """CPU fallback with row tiles and direct squared distances."""
+    # cdist can use a matrix product with catastrophic cancellation for
+    # translated clouds. Squaring a rounded sqrt also changes strict ties.
+    if n < 2:
+        empty = pts.new_empty(0, dtype=torch.int32)
+        return empty, empty.clone(), pts.new_empty(0)
+    step = max(1, (1 << 20) // n)
+    sources, targets, distances = [], [], []
+    count = 0
+    for start in range(0, n, step):
+        stop = min(start + step, n)
+        squared = pts.new_zeros((stop - start, n))
+        for coord in pts.unbind(dim=1):
+            delta = coord[start:stop, None] - coord[None, :]
+            squared.addcmul_(delta, delta)
+        mask = (squared < threshold_sq).triu_(diagonal=start + 1)
+        ii, jj = mask.nonzero(as_tuple=True)
+        count += ii.numel()
+        if max_edges is not None and count > max_edges:
+            raise MemoryError("Rips graph exceeds max_simplices")
+        sources.append((ii + start).int())
+        targets.append(jj.int())
+        distances.append(squared[ii, jj])
+    return torch.cat(sources), torch.cat(targets), torch.cat(distances)

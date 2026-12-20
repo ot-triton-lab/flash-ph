@@ -85,8 +85,8 @@ def enclosing_radius(
     """Compute enclosing radius: min_x max_y d(x, y).
 
     Any simplex with diameter > R cannot contribute a non-trivial
-    persistence pair (Ripser++ Proposition 4).  Using this as
-    ``max_edge_length`` guarantees no topological features are missed.
+    persistence pair (Ripser++ Proposition 4). With the strict cutoff,
+    choose a threshold above the full radius to include deaths at R.
 
     Parameters
     ----------

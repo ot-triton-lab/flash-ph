@@ -154,6 +154,7 @@ def direct_edge_enumerate(
     n: int,
     threshold_sq: float,
     B: int = 32,
+    *, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Direct Triton edge enumeration without Morton/AABB/CSR overhead.
 
@@ -170,6 +171,8 @@ def direct_edge_enumerate(
         Squared max_edge_length for filtering.
     B : int
         Tile size (default 32).
+    max_edges : int, optional
+        Stop after counting if the output would exceed the edge budget.
 
     Returns
     -------
@@ -200,9 +203,10 @@ def direct_edge_enumerate(
     if total_E == 0:
         return _empty(torch.int32), _empty(torch.int32), _empty(torch.float32)
 
-    assert total_E < 2**31, (
-        f"Edge count {total_E} exceeds int32 range; reduce max_edge_length"
-    )
+    if max_edges is not None and total_E > max_edges:
+        raise MemoryError("Rips graph exceeds max_simplices")
+    if 2 * total_E > torch.iinfo(torch.int32).max:
+        raise OverflowError("Rips adjacency offsets exceed int32")
 
     # Exclusive prefix sum over flattened counts (single int64 copy)
     flat_counts = counts.reshape(-1).to(torch.int64)

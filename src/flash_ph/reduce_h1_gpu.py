@@ -74,17 +74,22 @@ def _ranked_triangles(filt: RipsFiltration):
 
 
 def _h1_apparent_pairs(filt: RipsFiltration) -> SimplexPairs:
-    triangles, max_ranks, order = _ranked_triangles(filt)
-    max_ranks = max_ranks[order]
-    # An edge's earliest cofacet is apparent iff its maximum face is that
-    # edge. Triangle order groups such cofacets by their maximum edge rank.
-    first = torch.ones_like(max_ranks, dtype=torch.bool)
-    first[1:] = max_ranks[1:] != max_ranks[:-1]
-    triangle_rows = order[first]
-    return SimplexPairs(
-        _edge_vertices(filt, max_ranks[first]),
-        torch.stack([v[triangle_rows] for v in triangles], dim=1),
+    from flash_ph.kernels.apparent_pair_kernel import apparent_pair_scan
+
+    # A triangle's last edge cannot be in the forest. Scan every edge
+    # without building the forest or allocating and sorting all triangles.
+    # The smallest qualifying witness is first in colex for a fixed edge.
+    ranks = torch.arange(filt.edge_i.numel(), dtype=torch.int32, device=filt.edge_i.device)
+    ptr = filt.vert_adj_ptr
+    degree = int((ptr[1:] - ptr[:-1]).max().item()) if ranks.numel() else 0
+    mask, witness = apparent_pair_scan(
+        filt.edge_i, filt.edge_j, ranks, ptr, filt.vert_adj_idx, filt.vert_adj_rank,
+        degree, return_witness=True,
     )
+    mask = mask.bool()
+    edges = _edge_vertices(filt, ranks[mask])
+    triangles = torch.cat((edges, witness[mask, None].int()), dim=1)
+    return SimplexPairs(edges, triangles.sort(dim=1).values)
 
 
 def _h1_simplex_pairs(
@@ -291,7 +296,6 @@ def _prepare_numba_state(
     rank_to_filt: Tensor,
     cof_max_face: Tensor,
     is_apparent: Tensor,
-    return_all_pairs: bool = False,
 ):
     """Transfer GPU tensors to CPU and prepopulate Numba hash map + pool.
 
@@ -342,8 +346,6 @@ def _prepare_numba_state(
         hm_keys, hm_vals, hm_cap,
         pool_data, piv_start, piv_length, 0, 0,
     )
-    if return_all_pairs and num_piv != ap_indices_np.size:
-        raise MemoryError("Native reduction apparent-pair pivot pool exhausted")
 
     return (col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
             hm_keys, hm_vals, hm_cap,
@@ -555,7 +557,7 @@ def rips_h1_gpu_native(
         h1 = torch.stack([births, deaths], dim=1)
         return h1[births.argsort(stable=True)]
 
-    if return_all_pairs and max(E + T, 3 * T) > torch.iinfo(torch.int32).max:
+    if max(E + T, 3 * T) > torch.iinfo(torch.int32).max:
         raise OverflowError("Native H1 triangle ranks or cofacet offsets exceed int32")
     face_ranks = _lookup_face_ranks_gpu(
         *triangles, edge_i, edge_j, n,
@@ -593,7 +595,7 @@ def rips_h1_gpu_native(
     # --- Step 8: Prepare Numba state (CPU transfer + pool prepopulation) ---
     numba_state = _prepare_numba_state(
         col_ranks, cofacet_offsets, cofacet_ranks,
-        skip_mask, rank_to_filt, cof_max_face, is_apparent, return_all_pairs,
+        skip_mask, rank_to_filt, cof_max_face, is_apparent,
     )
     (col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
      hm_keys, hm_vals, hm_cap,

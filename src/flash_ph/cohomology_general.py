@@ -7,7 +7,7 @@ via CSR adjacency intersection, reads cofacets from pre-computed CSR arrays.
 Key simplification vs Rips version:
 - cofacet_ranks serve as BOTH sort key AND unique pivot ID (global rank is unique)
 - Single array per column entry instead of parallel (rank, colex) arrays
-- Apparent pair optimization: if σ is the oldest face of its youngest cofacet τ,
+- Apparent pair optimization: if σ is the latest facet of its earliest cofacet τ,
   the pair (σ, τ) is apparent and the reduction loop is skipped entirely
 """
 from __future__ import annotations
@@ -90,8 +90,8 @@ def _general_cohomology_reduce(
     num_piv = 0
 
     # Working buffers
-    cur = np.empty(MAX_COL, dtype=np.int32)
-    tmp = np.empty(MAX_COL, dtype=np.int32)
+    cur = np.empty(MAX_COL + 1, dtype=np.int32)
+    tmp = np.empty(MAX_COL + 1, dtype=np.int32)
 
     # Sort col_ranks indices by rank DESCENDING for processing order
     order = np.argsort(col_ranks)[::-1]
@@ -116,7 +116,7 @@ def _general_cohomology_reduce(
         # --- Apparent pair check (before copying into cur) ---
         youngest_cof = cofacet_ranks[c_start]  # smallest rank (sorted ascending)
         if cofacet_max_face_rank[youngest_cof] == r_e:
-            # σ is the oldest face of τ → apparent pair (skip reduction)
+            # σ is the latest facet of τ → apparent pair (skip reduction)
             all_pivots[n_all_piv] = youngest_cof
             n_all_piv += 1
 
@@ -130,6 +130,8 @@ def _general_cohomology_reduce(
                     pool_data[pool_ptr + i] = cofacet_ranks[c_start + i]
                 pool_ptr += cn
                 num_piv += 1
+            else:
+                raise MemoryError("Native reduction pivot pool exhausted")
 
             # Record pair if positive persistence
             if rank_to_filt[youngest_cof] > rank_to_filt[r_e]:
@@ -141,7 +143,7 @@ def _general_cohomology_reduce(
 
         # Copy cofacet ranks into working buffer (already sorted ascending)
         if cn > MAX_COL:
-            cn = MAX_COL  # truncate to avoid OOB on working buffer
+            raise MemoryError("Native reduction column capacity exceeded")
         for i in range(cn):
             cur[i] = cofacet_ranks[c_start + i]
 
@@ -160,6 +162,8 @@ def _general_cohomology_reduce(
                 pool_data[ps:ps + plen], plen,
                 tmp,
             )
+            if cn > MAX_COL:
+                raise MemoryError("Native reduction column capacity exceeded")
             # Swap buffers
             for i in range(cn):
                 cur[i] = tmp[i]
@@ -181,6 +185,8 @@ def _general_cohomology_reduce(
                     pool_data[pool_ptr + i] = cur[i]
                 pool_ptr += cn
                 num_piv += 1
+            else:
+                raise MemoryError("Native reduction pivot pool exhausted")
 
             # Output pair: birth = r_e, death = piv_rank
             # Compare filtration values for positive persistence
@@ -229,7 +235,8 @@ def _general_cohomology_reduce_v2(
     100 XOR iterations.  When the budget is exceeded, it returns early with
     ``pool_ptr = -1`` as a timeout sentinel.
 
-    ``return_all_pairs`` retains zero-length pairs and raises on capacity loss.
+    ``return_all_pairs`` retains zero-length pairs. Both modes raise on
+    capacity loss to prevent silently returning incorrect intervals.
     """
     K = col_ranks.shape[0]
 
@@ -253,8 +260,8 @@ def _general_cohomology_reduce_v2(
     num_piv = pre_num_piv
     pool_cap = pool_data.shape[0]
 
-    # In all-pairs mode one extra slot detects a truncated XOR.
-    capacity = MAX_COL + int(return_all_pairs)
+    # One extra slot detects a truncated XOR.
+    capacity = MAX_COL + 1
     cur = np.empty(capacity, dtype=np.int32)
     tmp = np.empty(capacity, dtype=np.int32)
 
@@ -298,7 +305,7 @@ def _general_cohomology_reduce_v2(
                     pool_data[pool_ptr + i] = cofacet_ranks[c_start + i]
                 pool_ptr += cn
                 num_piv += 1
-            elif return_all_pairs:
+            else:
                 raise MemoryError("Native reduction pivot pool exhausted")
 
             if return_all_pairs or rank_to_filt[youngest_cof] > rank_to_filt[r_e]:
@@ -309,9 +316,7 @@ def _general_cohomology_reduce_v2(
 
         # Copy cofacet ranks into working buffer
         if cn > MAX_COL:
-            if return_all_pairs:
-                raise MemoryError("Native reduction column capacity exceeded")
-            cn = MAX_COL
+            raise MemoryError("Native reduction column capacity exceeded")
         for i in range(cn):
             cur[i] = cofacet_ranks[c_start + i]
 
@@ -331,7 +336,7 @@ def _general_cohomology_reduce_v2(
                 pool_data[ps:ps + plen], plen,
                 tmp,
             )
-            if return_all_pairs and cn > MAX_COL:
+            if cn > MAX_COL:
                 raise MemoryError("Native reduction column capacity exceeded")
             for i in range(cn):
                 cur[i] = tmp[i]
@@ -366,7 +371,7 @@ def _general_cohomology_reduce_v2(
                     pool_data[pool_ptr + i] = cur[i]
                 pool_ptr += cn
                 num_piv += 1
-            elif return_all_pairs:
+            else:
                 raise MemoryError("Native reduction pivot pool exhausted")
 
             if return_all_pairs or rank_to_filt[piv_rank] > rank_to_filt[r_e]:

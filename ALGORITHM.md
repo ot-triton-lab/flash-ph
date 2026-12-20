@@ -38,9 +38,10 @@ Since $T \gg E$ in typical Rips complexes (e.g., $T = 354K$ vs $E = 33K$ for a 1
 
 ### 2.2 Apparent Pairs (~98% of Columns)
 
-An edge $e$ is an **apparent pair** with triangle $t$ if:
-1. $t$ is the youngest cofacet of $e$ (the triangle with smallest diameter containing $e$)
-2. $e$ is the oldest face of $t$ (the edge with largest diameter in $t$)
+An edge $e$ and triangle $t$ form an **apparent pair** when both conditions hold.
+
+1. $t$ is the earliest cofacet of $e$ under the full simplex order.
+2. $e$ is the latest facet of $t$ under the same order.
 
 If both conditions hold, $e$ and $t$ form a persistence pair without any column reduction — we know immediately that $e$ creates a cycle at birth and $t$ fills it at death.
 
@@ -144,14 +145,14 @@ Each round processes all components in parallel. Boruvka needs $O(\log n)$ round
 For each edge (i,j):
     N(i) = neighbors of i (from CSR adjacency)
     N(j) = neighbors of j (from CSR adjacency)
-    Triangles = {(i,j,k) : k ∈ N(i) ∩ N(j)}
+    Triangles = {(i,j,k) : k ∈ N(i) ∩ N(j), k > j}
 ```
 
 The intersection $N(i) \cap N(j)$ is computed via merge of sorted adjacency lists — a classic CSR operation.
 
 **Triton implementation**:
-- BLOCK_T=64 edges per Triton program
-- Each program loads $N(i)$ and $N(j)$ into shared memory
+- BLOCK_E=128 edges per Triton program
+- Masked neighbour loads from the two adjacency rows
 - Merge-intersection via two-pointer scan
 - Outputs: triangle vertices $(v_0, v_1, v_2)$ and max edge rank
 
@@ -159,27 +160,18 @@ The intersection $N(i) \cap N(j)$ is computed via merge of sorted adjacency list
 
 ### Stage 3b: GPU Apparent Pair Pre-Detection
 
-**Problem**: for each edge $e$, determine if it's an apparent pair.
+The native H1 reduction builds a list of incident triangle ranks for
+each edge, sorted in ascending order. For each edge outside the forest,
+it takes the first incident triangle and compares the triangle's maximum
+edge rank with the edge's own rank. Every match is an apparent pair.
 
-**Algorithm**: for edge $e = (i,j)$ with rank $r_e$:
-
-```
-For each cofacet triangle t containing e:
-    Let r_t = max edge rank of t
-    If r_t is the smallest among all cofacets of e:
-        Let e' = face of t with rank r_t
-        If e' == e (i.e., e is the oldest face of t):
-            e is an apparent pair with t
-```
-
-**Implementation**: flash-ph uses vectorized PyTorch operations on the cofacet CSR:
-- `scatter_reduce` (min) over cofacet triangle ranks → find youngest cofacet per edge
-- `searchsorted` on packed face keys → look up whether the edge is the oldest face
-- Vectorized comparison → boolean mask of apparent pairs
-
-This resolves ~98% of edges without any column reduction. The remaining ~2% are residual columns.
-
-> **Note**: flash-tda (the parent project) implements this as a Triton kernel (`apparent_pair_kernel.py`, BLOCK_E=128). flash-ph uses the PyTorch path which is simpler and achieves similar performance since the scatter/searchsorted operations are already GPU-accelerated.
+The standalone H1 apparent query can skip triangle enumeration. For a
+fixed edge uv, find the first common neighbour w for which both uw and vw
+rank below uv. This makes uv the last edge. The first qualifying w in
+vertex order gives the earliest triangle in colex order for this edge.
+The scan needs no spanning forest, since an edge with this witness cannot
+be a forest edge. A scan truncated by a degree cap could miss pairs, so
+the exact query uses the CPU path above the kernel limit.
 
 ### Stage 3c: Adaptive Numba Residual Reduction
 
@@ -264,7 +256,7 @@ flash-ph produces **identical** persistence diagrams to ripser (verified across 
 The parity comes from:
 1. Same mathematical framework: Vietoris-Rips with $\mathbb{Z}/2\mathbb{Z}$ coefficients
 2. Same algorithmic structure: cohomology reduction with apparent pairs
-3. Same edge ordering: colex order within each filtration value
+3. A face-compatible simplex order that refines the filtration values
 4. Careful floating-point handling: `float32` throughout (matching ripser's default)
 
 ### Threshold and Essential Bars
@@ -436,25 +428,24 @@ The largest potential gain is replacing the CPU residual reduction with GPU-para
 
 flash-ph uses `float32` for all distance computations, matching ripser's default. This means:
 - Edge distances are `sqrt(float32)` — precision to ~7 decimal digits
-- Filtration ordering is stable: ties broken by colex order on vertex indices
-- No accumulated rounding: each distance is computed once and stored
+- A stable sort resolves equal squared distances using the packed edge key.
+- Floating-point rounding near a threshold can affect edge inclusion.
 
-### Colex Ordering
+### Simplex ordering and matrix export
 
-Within a filtration value, simplices are ordered by **colexicographic order** on their vertex indices. For edges: $(i,j) < (i',j')$ iff $j < j'$ or ($j = j'$ and $i < i'$). This is a convention shared with ripser and ensures deterministic output.
+The native queries order edges by squared distance and the low 32 bits
+of colex, using a stable sort. Higher simplices of the same dimension
+are ordered by maximum edge rank, then colex. For each last edge uv,
+earlier common neighbours w in increasing order generate all triangles
+uvw. For x < w adjacent to u, v and w via earlier edges, the tetrahedron
+uvxw has latest facet uvw. The first such x gives its apparent partner.
 
-### Packed Integer Keys
-
-For fast lookup of simplices (triangle → face ranks, cofacet adjacency), vertex tuples are packed into 64-bit integers:
-
-```
-key = v0 + (v1 << 16) + (v2 << 32)     # triangle
-key = v0 + (v1 << 16) + (v2 << 32) + (v3 << 48)  # tetrahedron
-```
-
-This limits vertex count to $n < 65536$ (16 bits per vertex) but enables $O(\log n)$ lookup via `torch.searchsorted` instead of $O(1)$ Python dict lookup with enormous constant factor.
-
-For tetrahedron colex ranks, naive computation of $\binom{n}{4}$ overflows `int64`. flash-ph uses early division: `v*(v-1)//2 * (v-2)*(v-3)//2 // 6`.
+The matrix query interleaves dimensions by squared diameter, then dimension.
+It builds the boundary D over F2 and reduces columns from left to right.
+Each column addition is repeated on the corresponding column of V, which
+starts at the identity. This preserves R = DV. The output includes every
+column through dimension max_dim + 1. The diagram and pair paths do not
+retain V.
 
 ## 8. Related Work and Landscape
 

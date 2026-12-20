@@ -122,6 +122,8 @@ def _prepopulate_apparent_pool(
                 pool_data[pool_ptr + i] = cofacet_ranks[c_start + i]
             pool_ptr += cn
             num_piv += 1
+        else:
+            raise MemoryError("Native reduction apparent-pair pivot pool exhausted")
     return pool_ptr, num_piv
 
 

@@ -5,10 +5,7 @@ import numpy as np
 
 from flash_ph import rips_persistence, auto_threshold, enclosing_radius, RipsComplex
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA required"
-)
-device = "cuda"
+device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def _compare_diagrams(gpu_dgm, ripser_dgm, atol=1e-4):
@@ -142,7 +139,7 @@ def test_device_consistency():
     pts = torch.randn(20, 2, device=device)
     dgms = rips_persistence(pts, max_edge_length=2.0)
     for dgm in dgms:
-        assert dgm.device.type == "cuda", f"Expected cuda, got {dgm.device}"
+        assert dgm.device == pts.device
 
 
 # ---------------------------------------------------------------------------
@@ -193,8 +190,17 @@ def test_sphere_h2():
 
     torch.manual_seed(42)
     n = 20
-    pts = torch.randn(n, 3, device=device)
-    pts = pts / pts.norm(dim=1, keepdim=True)
+    if device == "cuda":
+        pts = torch.randn(n, 3, device=device)
+        pts = pts / pts.norm(dim=1, keepdim=True)
+    else:
+        # CPU and CUDA seeds produce different samples. Use a Fibonacci
+        # sphere for even coverage at n=20 before adding the same noise.
+        i = torch.arange(n)
+        z = 1 - (2 * i + 1) / n
+        angle = i * torch.pi * (3 - 5 ** 0.5)
+        radius = (1 - z * z).sqrt()
+        pts = torch.stack((radius * angle.cos(), radius * angle.sin(), z), dim=1)
     pts += torch.randn_like(pts) * 0.05
     threshold = 2.0
 
@@ -333,8 +339,8 @@ def test_numpy_input():
 
     dgms = rips_persistence(pts_np, max_edge_length=threshold)
     assert len(dgms) == 2
-    # Output should be on CUDA since auto-converted
-    assert dgms[0].device.type == "cuda"
+    # NumPy inputs use CUDA when it is available.
+    assert dgms[0].device.type == device
 
     # Verify parity
     result = ripser_mod.ripser(pts_np, maxdim=1, thresh=threshold)
@@ -546,8 +552,13 @@ def test_clifford_torus_betti():
     """
     torch.manual_seed(42)
     n = 200
-    t = torch.rand(n, device=device) * 2 * torch.pi
-    s = torch.rand(n, device=device) * 2 * torch.pi
+    if device == "cuda":
+        t = torch.rand(n, device=device) * 2 * torch.pi
+        s = torch.rand(n, device=device) * 2 * torch.pi
+    else:
+        # Avoid a sample gap producing a third long H1 bar on CPU.
+        grid = torch.cartesian_prod(torch.arange(10) / 10, torch.arange(20) / 20)
+        t, s = grid.T * 2 * torch.pi
     pts = torch.stack([torch.cos(t), torch.sin(t),
                        torch.cos(s), torch.sin(s)], dim=1) / (2 ** 0.5)
     pts += torch.randn_like(pts) * 0.02

@@ -2,7 +2,7 @@
 
 **GPU-accelerated exact Rips persistent homology**
 
-flash-ph computes exact Vietoris-Rips persistent homology (H0, H1, H2) over Z/2Z using PyTorch + Triton kernels on NVIDIA GPUs. The public API includes `rips_persistence`, `auto_threshold`, `enclosing_radius`, and a GUDHI-compatible `RipsComplex` class.
+flash-ph computes exact Vietoris-Rips persistent homology (H0, H1, H2) over Z/2Z using PyTorch + Triton kernels on NVIDIA GPUs. Use `rips_persistence` for intervals, `rips_persistence_pairs` or `rips_apparent_pairs` for simplex identities, and `rips_decomposition` for sparse boundary matrices. The `RipsComplex` class provides the same queries.
 
 ## Install
 
@@ -20,6 +20,8 @@ pip install -e ".[dev]"
 | Triton | >= 3.0 | Auto-installed with PyTorch (tested: 3.6.0) |
 | Numba | >= 0.60 | CPU fallback for cohomology reduction (tested: 0.63.1) |
 | NumPy | >= 1.24 | Tested: 2.3.5 |
+| SciPy | | Sparse matrices |
+| giotto-ph | | CPU and H2 diagram reduction |
 
 **Dev extras (for testing and benchmarks):**
 
@@ -27,7 +29,6 @@ pip install -e ".[dev]"
 |---------|-------|
 | pytest | Test runner |
 | ripser | CPU reference for parity checks |
-| giotto-ph | CPU baseline for benchmarks |
 
 ## Quick Start
 
@@ -78,17 +79,54 @@ live on the same device as the point tensor. An all-`-1` death row marks
 a birth that survives the truncated filtration. Both queries include
 zero-length pairs and sort rows by birth rank.
 
-The native simplex order uses input order for vertices, the stable
-`(float32 squared distance, low 32 bits of colex)` sort for edges, and
-`(maximum edge rank, triangle colex)` for triangles. Pair identities can
-depend on how ties are resolved. An apparent pair consists of the latest
-facet of a simplex and its earliest cofacet in this order. The standalone
-query uses the edge and triangle enumeration and skips column reduction.
+Use `h1.as_dict()` for a Python lookup keyed by birth vertex tuples. A
+value of `None` means an essential birth. A missing key means the simplex
+is absent from that table. The conversion copies data to the CPU.
 
-Both queries use the native implementation on CPU or CUDA for
-`max_dim=0` or `max_dim=1`. The diagram API supports giotto-ph and H2.
+Vertices use input order. Edges use the stable
+`(float32 squared distance, low 32 bits of colex)` order. Triangles and
+tetrahedra use `(maximum edge rank, colex)`. Ties affect simplex identities.
+An apparent pair joins a simplex to its earliest cofacet when that simplex
+is the cofacet's latest facet. Equal endpoints alone do not imply this.
+
+Both queries accept `max_dim` in `{0, 1, 2}`. The H1 apparent query scans
+neighbour lists directly. It falls back to an exact CPU scan for degrees
+above the Triton limit. H1 persistence pairs still require triangles and
+reduction workspace. H2 pair queries enumerate cliques on the CPU. They
+can take a long time on dense graphs. Both return tensors on the point
+device. Neither query constructs the change-of-basis matrix.
 `RipsComplex.persistence_pairs()` and `RipsComplex.apparent_pairs()`
 compute their results on demand.
+
+### Sparse boundary decomposition
+
+```python
+import torch
+from flash_ph import RipsComplex
+
+square = torch.tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.]])
+rips = RipsComplex(square, 1.5)
+assert rips.persistence_pairs()[1].as_dict()[(2, 3)] == (1, 2, 3)
+dec = rips.decomposition(max_dim=1)
+assert dec.D.shape == (14, 14)  # 4 vertices, 6 edges, 4 triangles
+assert not ((dec.D @ dec.V - dec.R).data % 2).any()
+```
+
+`rips_decomposition(points, max_edge_length, max_dim=1)` and the method
+above compute a forward boundary reduction on the CPU. The result contains
+SciPy CSC matrices `D`, `R`, `V` with uint8 entries. Apply arithmetic modulo
+two. `V` is unit upper triangular. Each nonempty column of `R` has a distinct
+last nonzero row. For column `j` with last row `i`, the pair is
+`(dec.simplices[i], dec.simplices[j])`. `dec.filtration` gives the diameters
+in the same order. Simplices are interleaved by squared diameter, then
+dimension, then the within-dimension order above.
+
+All columns through dimension `max_dim + 1` are included. Zero columns in
+the highest dimension may still die in a larger skeleton. Export is meant
+for small complexes. The default limits are `max_simplices=100_000` and
+`max_nnz=5_000_000` across all three matrices. Exceeding either raises
+`MemoryError`. Temporary storage is additional, and sparse factors can grow
+quadratically. Neither the diagram API nor pair queries pay for this export.
 
 ## Scope and Guarantees
 
@@ -105,17 +143,17 @@ compute their results on demand.
 Two built-in strategies:
 
 - **`auto_threshold(pts, k=20, percentile=95)`** -- returns the 95th percentile of k-nearest-neighbor distances. Keeps the Rips graph sparse; recommended for d > 3 where distance concentration makes the full complex unnecessary.
-- **`enclosing_radius(pts)`** -- returns min_x max_y d(x, y). Guarantees no topological features are missed, but can be expensive for large point clouds.
+- **`enclosing_radius(pts)`** -- returns min_x max_y d(x, y). With the strict cutoff, use a threshold above this value to include features dying at the radius. Subsampling gives only an estimate.
 
 In high dimensions, pairwise distances concentrate around their mean, so `auto_threshold` with moderate k is usually sufficient to capture all relevant features while keeping memory and runtime manageable.
 
 ## Architecture Overview
 
-flash-ph uses a hybrid GPU/CPU pipeline:
+For persistence diagrams, the execution path depends on the device and dimension.
 
-- **H0 (connected components):** GPU Boruvka MST on pairwise edge distances. Fully parallel, no CPU reduction needed.
-- **H1 (loops):** Triton apparent pair detection kernel (BLOCK_E=128 edges per program) identifies ~95--99% of columns. Remaining columns are reduced by a Numba cohomology reduction on CPU.
-- **H2 (voids):** Triton triangle and tetrahedron enumeration via CSR merge-intersection, followed by a GPU CSR builder with restricted ranking and packed int64 face matching. Residual columns fall through to Numba cohomology reduction with clearing cascade from H1.
+- **H0** uses the Borůvka spanning forest with edge ranks as weights.
+- **H1 on CUDA** uses Triton triangle enumeration, PyTorch apparent-pair detection and a Numba residual reduction. The adaptive backend can switch to giotto-ph.
+- **CPU diagrams and H2 requests** use giotto-ph with edge collapse for the higher dimensions. Simplex queries and matrix export use the original graph without collapse.
 
 All Triton kernels pay a one-time JIT compilation cost on first invocation (see Warmup below).
 
