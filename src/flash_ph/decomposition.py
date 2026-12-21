@@ -123,8 +123,8 @@ def rips_decomposition(
 
     Includes all simplices through dimension max_dim + 1, including zero
     columns. Top-dimensional zero columns need higher cofaces to decide
-    persistence beyond max_dim. The CPU reduction retains every column of
-    V and can have quadratic fill. max_simplices bounds the skeleton size,
+    persistence beyond max_dim. Reduction runs on the input device and
+    retains every column of V. max_simplices bounds the skeleton size,
     max_nnz the combined stored entries of D, R and V. These are output
     limits. Distance computation and reduction need temporary memory too.
 
@@ -142,6 +142,12 @@ def rips_decomposition(
     filt = rips_filtration(
         points, max_edge_length, max_edges=max_simplices - len(points),
     )
+
+    if points.is_cuda:
+        from flash_ph.gpu_decomposition import decompose
+
+        with torch.cuda.device(points.device):
+            return decompose(filt, max_dim, max_simplices, max_nnz)
 
     squared = filt.edge_dist_sq.tolist()
     entries = [(0.0, (i,)) for i in range(filt.n)]

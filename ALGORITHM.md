@@ -170,8 +170,8 @@ fixed edge uv, find the first common neighbour w for which both uw and vw
 rank below uv. This makes uv the last edge. The first qualifying w in
 vertex order gives the earliest triangle in colex order for this edge.
 The scan needs no spanning forest, since an edge with this witness cannot
-be a forest edge. A scan truncated by a degree cap could miss pairs, so
-the exact query uses the CPU path above the kernel limit.
+be a forest edge. The CUDA simplex query runs the intersection to its
+first match or exhaustion, with no fixed degree cap.
 
 ### Stage 3c: Adaptive Numba Residual Reduction
 
@@ -203,7 +203,7 @@ This catches catastrophically expensive columns that no external post-call check
 ### Stage 4: giotto-ph C++ Reduction (H2, and H1 Fallback)
 
 giotto-ph's C++ engine is used in two cases:
-- **H2 (max_dim=2)**: always, since H2 apparent pair optimization is less effective
+- **H2 (max_dim=2)** with the automatic or giotto-ph diagram backend
 - **H1 fallback**: when the adaptive backend (`backend='auto'`) determines that Numba residual reduction is slower than giotto-ph, or when `backend='giotto'` is explicitly requested
 
 The pipeline:
@@ -291,16 +291,15 @@ Total GPU memory: $O(E + T)$. For $n=20K$ at moderate threshold: ~50MB.
 - giotto-ph internal: $O(E + T)$ for reduction
 - Numba residual buffers: $O(E_{res} \cdot \bar{c})$
 
-### Why Not Fully GPU?
+### CUDA reduction tradeoffs
 
-The column reduction (Numba residual + giotto-ph C++) remains on CPU because:
-1. **Data-dependent control flow**: reduction involves chasing pivot chains that are inherently serial
-2. **Sparse data structures**: columns are sparse with variable-length entries — GPU parallelism doesn't help when each thread follows a different-length chain
-3. **Small workload**: only ~2% of columns for H1 residual; the overhead of GPU kernel launches would exceed the computation
+Automatic diagrams keep the adaptive CPU backends described above.
+Explicit GPU diagrams and simplex queries use parallel sparse column
+operations. Their cost depends on the number of unresolved pivots, the
+length of dependent chains, and the size of intermediate supports.
+A small residual problem may be dominated by kernel launches.
 
-The 98%/2% split (GPU apparent pairs / CPU residual) is the sweet spot: the GPU handles the embarrassingly parallel part, the CPU handles the inherently serial part.
-
-### Scaling Limits (A100-80GB, H0+H1)
+### Scaling Limits (A100-80GB, automatic H0+H1 diagrams)
 
 flash-ph targets $d \geq 4$ where Alpha complexes are unavailable. The practical ceiling depends critically on **graph density**, which in turn depends on the interplay between the data geometry and the threshold.
 
@@ -420,7 +419,8 @@ The A100-80GB has peak FP32 throughput of 19.5 TFLOPS and memory bandwidth of 2.
 | Apparent pairs | scatter_reduce atomics | Warp-level reduction, deterministic merge |
 | Residual reduction | Serial pivot chains (CPU) | **SpecSeq++ GPU parallel reduction** |
 
-The largest potential gain is replacing the CPU residual reduction with GPU-parallel boundary matrix reduction (SpecSeq++ approach). This would shift the bottleneck from "2% of columns on CPU" to "all columns on GPU" — eliminating the fundamental CPU/GPU handoff.
+Use the CUDA benchmark to measure reduction time and memory on a given
+input. The automatic backend estimates above concern the hybrid pipeline.
 
 ## 8. Numerical Considerations
 
@@ -440,12 +440,42 @@ earlier common neighbours w in increasing order generate all triangles
 uvw. For x < w adjacent to u, v and w via earlier edges, the tetrahedron
 uvxw has latest facet uvw. The first such x gives its apparent partner.
 
-The matrix query interleaves dimensions by squared diameter, then dimension.
-It builds the boundary D over F2 and reduces columns from left to right.
-Each column addition is repeated on the corresponding column of V, which
-starts at the identity. This preserves R = DV. The output includes every
-column through dimension max_dim + 1. The diagram and pair paths do not
-retain V.
+### Pruning and CUDA column operations
+
+Let S be the latest facet, either uv or uvw. The link scan visits valid
+extra vertices in increasing order. Its first match a gives an apparent
+pair with S. For a later match x, suppose ax is an edge earlier than uv.
+Then S together with a and x is a simplex. Over F2, its boundary has zero
+boundary. The column for S plus x therefore equals the sum of the other
+facet columns. All those columns precede it. Removing u or v lowers the
+last edge, removing x gives the first match, and removing w (if present)
+lowers colex because a < x < w. Discarding such a column preserves every
+prefix span, including at ties.
+
+For H2 the earlier common neighbours of uv form an ordered link. Up to
+the first vertex missing an earlier edge to the smallest vertex, every
+tetrahedron beyond each apparent match satisfies the rule above. The
+first vertex missing that edge must itself be processed. A triangle
+with an apparent tetrahedron is an H2 birth and cannot kill H1.
+When all nonempty links have this smallest vertex adjacent to every
+other link vertex, H1 deaths are exactly the first triangles and every
+H2 birth is apparent. Interval queries then need only the edge graph.
+
+Each residual batch stores sorted (column, row) entries. In each round,
+columns with a shared last nonzero row add the earliest such column.
+Already established pivots take precedence. Their supports come from
+earlier batches or the implicit apparent boundary. Every addition comes
+from an earlier column and strictly lowers the target pivot. Hence the
+rounds terminate, preserving the span of each prefix and the pair order.
+Only reduced non-apparent pivots survive between batches. Sparse fill
+and scans over candidate cofacets can still be large.
+
+Matrix export interleaves dimensions by squared diameter, then dimension.
+It retains every column through dimension max_dim + 1 and disables pruning.
+Every column addition to R also applies to V, which starts at the identity.
+This preserves R = DV over F2. CPU and CUDA may choose different valid
+bases and reduced columns with the same pivots. The diagram and pair
+paths have no basis matrix.
 
 ## 8. Related Work and Landscape
 
@@ -514,9 +544,7 @@ PyTorch layers that backpropagate through persistence diagrams. Not about speed 
 | Edge enumeration | CPU $O(n^2)$ | CPU $O(n^2)$ | CPU $O(n^2)$ | CPU | CPU $O(n)$ approx | **GPU Triton** |
 | H0 (MST) | CPU serial | CPU serial | CPU serial | — | — | **GPU Boruvka** |
 | Apparent pairs | CPU serial | **GPU CUDA** | CPU parallel | — | — | **GPU PyTorch** |
-| Boundary reduction | CPU serial | CPU serial | CPU lockfree | **GPU parallel** | CPU serial | CPU (Numba/giotto) |
+| Boundary reduction | CPU serial | CPU serial | CPU lockfree | **GPU parallel** | CPU serial | CUDA sparse or CPU (Numba/giotto) |
 | Edge collapse | No | No | **Yes (C++)** | No | N/A | Yes (via giotto) |
 | Exact? | Yes | Yes | Yes | Yes | No (approx) | **Yes** |
 | Sparse input? | COO | COO | Dense/COO | Dense | Geometric net | **Thresholded COO/CSR** |
-
-**The main open direction**: combining flash-ph's GPU sparse complex construction (stages 1-3) with SpecSeq++'s GPU boundary matrix reduction (stage 4) would create a fully GPU-native exact Rips PH pipeline with no CPU bottleneck.

@@ -21,7 +21,7 @@ pip install -e ".[dev]"
 | Numba | >= 0.60 | CPU fallback for cohomology reduction (tested: 0.63.1) |
 | NumPy | >= 1.24 | Tested: 2.3.5 |
 | SciPy | | Sparse matrices |
-| giotto-ph | | CPU and H2 diagram reduction |
+| giotto-ph | | CPU diagrams and automatic H2 diagram reduction |
 
 **Dev extras (for testing and benchmarks):**
 
@@ -89,14 +89,44 @@ tetrahedra use `(maximum edge rank, colex)`. Ties affect simplex identities.
 An apparent pair joins a simplex to its earliest cofacet when that simplex
 is the cofacet's latest facet. Equal endpoints alone do not imply this.
 
-Both queries accept `max_dim` in `{0, 1, 2}`. The H1 apparent query scans
-neighbour lists directly. It falls back to an exact CPU scan for degrees
-above the Triton limit. H1 persistence pairs still require triangles and
-reduction workspace. H2 pair queries enumerate cliques on the CPU. They
-can take a long time on dense graphs. Both return tensors on the point
-device. Neither query constructs the change-of-basis matrix.
-`RipsComplex.persistence_pairs()` and `RipsComplex.apparent_pairs()`
-compute their results on demand.
+Both queries accept `max_dim` in `{0, 1, 2}` and work on demand through
+`RipsComplex.persistence_pairs()` and `RipsComplex.apparent_pairs()`.
+The CPU path streams tetrahedra for H2.
+
+### CUDA simplex queries and intervals
+
+```python
+import torch
+from flash_ph import rips_persistence, rips_persistence_pairs, rips_apparent_pairs
+
+x = torch.randn(40, 3, device="cuda")
+bars = rips_persistence(x, 2.0, max_dim=2, backend="gpu")
+pairs = rips_persistence_pairs(x, 2.0, max_dim=2)
+apparent = rips_apparent_pairs(x, 2.0, max_dim=2)
+```
+
+CUDA pair queries use Triton to intersect sorted neighbour lists and find
+the first qualifying cofacet. The apparent query ends there. Full pairs
+use those pivots implicitly, skip provably dependent columns, and reduce
+the remaining candidates in batches of at most 65,536 columns. The
+filtration, sparse supports and pair tensors stay on the GPU. Dynamic
+output sizes and loop decisions require some host synchronization.
+
+For intervals alone, `backend="gpu"` skips vertex tables. When every
+nonempty edge link has its smallest vertex adjacent to all others via
+earlier edges, GPU H2 intervals also skip the entire triangle table.
+Otherwise H2 uses one packed key per triangle plus scan and reduction
+workspace. The packed representation supports up to 2,147,483,647
+triangles. Pair queries never allocate the full tetrahedron table or V.
+Dense inputs can still require quartic scanning, and reduced columns can
+grow. A complete graph on 1,000 vertices has 165,668,499 H2 pairs including
+zero-length pairs, about 4.64 GB for the two output tensors alone.
+
+To measure median wall time and peak additional PyTorch allocation on
+your GPU, run `python -m flash_ph.bench.bench_gpu_pairs --points 40`.
+Add `--intervals-only` to skip the vertex tables. Use
+`TRITON_INTERPRET=1 python -m pytest -q src/flash_ph/testing/test_gpu_pairs.py`
+for CPU interpreter checks with Triton installed.
 
 ### Sparse boundary decomposition
 
@@ -113,8 +143,9 @@ assert not ((dec.D @ dec.V - dec.R).data % 2).any()
 ```
 
 `rips_decomposition(points, max_edge_length, max_dim=1)` and the method
-above compute a forward boundary reduction on the CPU. The result contains
-SciPy CSC matrices `D`, `R`, `V` with uint8 entries. Apply arithmetic modulo
+above reduce on the point device. CUDA computes the sparse boundary
+and applies parallel column additions to R and V before copying the
+results to the host. Both paths return CPU SciPy CSC matrices `D`, `R`, `V` with uint8 entries. Apply arithmetic modulo
 two. `V` is unit upper triangular. Each nonempty column of `R` has a distinct
 last nonzero row. For column `j` with last row `i`, the pair is
 `(dec.simplices[i], dec.simplices[j])`. `dec.filtration` gives the diameters
@@ -152,8 +183,8 @@ In high dimensions, pairwise distances concentrate around their mean, so `auto_t
 For persistence diagrams, the execution path depends on the device and dimension.
 
 - **H0** uses the Borůvka spanning forest with edge ranks as weights.
-- **H1 on CUDA** uses Triton triangle enumeration, PyTorch apparent-pair detection and a Numba residual reduction. The adaptive backend can switch to giotto-ph.
-- **CPU diagrams and H2 requests** use giotto-ph with edge collapse for the higher dimensions. Simplex queries and matrix export use the original graph without collapse.
+- **Automatic CUDA diagrams** use adaptive Numba or giotto-ph for H1, and giotto-ph with edge collapse for H1 + H2. CPU diagrams use giotto-ph for the higher dimensions.
+- **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
 All Triton kernels pay a one-time JIT compilation cost on first invocation (see Warmup below).
 
@@ -240,7 +271,9 @@ flash-ph builds on and complements several lines of work in computational persis
 - Sparse COO handoff to giotto-ph's edge collapse — starting from fewer edges than a dense point cloud
 - Adaptive time-budget fallback: monitors per-column Numba reduction cost and switches to giotto-ph when topology-dependent hard cases arise
 
-**Open direction:** SpecSeq++ (2025) GPU-parallelizes boundary matrix reduction itself — the one stage flash-ph still delegates to CPU. Combining flash-ph's GPU sparse complex construction with SpecSeq++-style GPU reduction could eliminate the dense-regime bottleneck entirely.
+The CUDA boundary reducer uses simultaneous additions from the first
+column with each pivot. See [ALGORITHM.md](ALGORITHM.md) for the order
+and the exact pruning criterion.
 
 ## Warmup
 

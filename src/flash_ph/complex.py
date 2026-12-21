@@ -53,8 +53,9 @@ class RipsComplex:
         homology_coeff_field : int
             Must be 2 (Z/2Z). Kept for GUDHI API compatibility.
         backend : str
-            H1 reduction backend (``'auto'``, ``'gpu'``, or ``'giotto'``).
-            Only used when ``max_dim=1`` on CUDA. Default ``'auto'``.
+            CUDA diagram backend for H1 or H1 + H2. Use ``'gpu'`` for
+            sparse GPU reduction, ``'giotto'`` for C++, or ``'auto'``
+            for the default adaptive H1 and giotto-ph H2 paths.
 
         Returns None (GUDHI convention).
         """
@@ -88,7 +89,7 @@ class RipsComplex:
     def decomposition(
         self, max_dim: int = 1, *, max_simplices: int = 100_000, max_nnz: int = 5_000_000,
     ) -> RipsDecomposition:
-        """Compute the sparse F2 boundary decomposition on CPU, without caching."""
+        """Reduce on the point device and return CPU SciPy matrices without caching."""
         return rips_decomposition(
             self._points, self._max_edge_length, max_dim,
             max_simplices=max_simplices, max_nnz=max_nnz,

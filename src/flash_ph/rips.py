@@ -156,10 +156,11 @@ def rips_filtration(
         # Direct Triton: no sort, no AABB, no perm mapping
         from flash_ph.kernels.edge_kernel import direct_edge_enumerate
 
-        lo_ij, hi_ij, dist_sq = direct_edge_enumerate(
-            points.float().contiguous(), n, threshold_sq, _BLOCK_SIZE,
-            max_edges=max_edges,
-        )
+        with torch.cuda.device(device):
+            lo_ij, hi_ij, dist_sq = direct_edge_enumerate(
+                points.float().contiguous(), n, threshold_sq, _BLOCK_SIZE,
+                max_edges=max_edges,
+            )
     else:
         # CPU fallback on unsorted points
         lo_ij, hi_ij, dist_sq = _cpu_edge_enumerate(

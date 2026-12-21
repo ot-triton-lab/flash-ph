@@ -1,11 +1,8 @@
 """Public API for Vietoris-Rips persistent homology (H0 + H1 + H2).
 
-Pipeline:
-- GPU (CUDA): tiled edge enumeration -> Boruvka MST (H0)
-- H1 only (max_dim=1): GPU-native reduction (Triton apparent pairs +
-  triangle enumeration + Numba residual reduction)
-- H1+H2 (max_dim=2): GPU edges -> COO sparse distance matrix ->
-  giotto-ph C++ reduction (H1/H2)
+CUDA uses tiled edge enumeration and a Boruvka spanning forest. Pair
+queries and explicit GPU diagram requests use batched boundary reduction.
+Automatic diagrams retain adaptive H1 and giotto-ph H2 reduction.
 """
 from __future__ import annotations
 
@@ -136,10 +133,10 @@ def rips_persistence(
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
         H2 uses 16-bit vertex packing internally, requiring n < 65536.
     backend : str
-        H1 reduction backend (only used when ``max_dim=1`` on CUDA).
-        ``'auto'`` (default) — heuristic selects GPU-native or giotto-ph.
-        ``'gpu'`` — always use GPU-native (Numba residual).
-        ``'giotto'`` — always use giotto-ph C++ reduction.
+        Higher-dimensional reduction on CUDA. The default ``'auto'`` uses
+        adaptive H1 reduction or giotto-ph for H1 + H2. Use ``'gpu'`` for
+        Triton link scans and sparse GPU reduction through H2, or
+        ``'giotto'`` for the C++ backend. CPU diagrams use giotto-ph.
 
     Returns
     -------
@@ -215,6 +212,12 @@ def rips_persistence(
         return [h0]
 
     # Step 3+4: H1 (+H2)
+    if device.type == "cuda" and backend == "gpu":
+        from flash_ph.gpu_pairs import higher
+
+        with torch.cuda.device(device):
+            return [h0] + higher(filt, max_dim, mst_idx, intervals=True)
+
     if max_dim == 1 and device.type == 'cuda':
         # GPU-native H1 reduction with adaptive giotto-ph fallback
         from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
@@ -246,14 +249,20 @@ def rips_persistence_pairs(
 ) -> list[SimplexPairs]:
     """Return simplex pairs by dimension, including zero-length pairs.
 
-    H0/H1 use the native reducer. H2 streams tetrahedra on CPU. Rows
-    are ordered by birth rank within the dimension. Vertices have input
-    row order. Edges use the filtration's stable (squared distance,
+    CUDA uses implicit apparent pivots and batched sparse reduction.
+    The CPU path streams tetrahedra for H2. Rows follow birth rank
+    within each dimension. Vertices have input row order. Edges use the filtration's stable (squared distance,
     low 32 bits of colex) sort. Triangles use (max edge rank, colex).
     See SimplexPairs for the essential-birth convention.
     """
     filt = _pair_filtration(points, max_edge_length, max_dim)
     device = filt.edge_i.device
+    if device.type == "cuda":
+        from flash_ph.gpu_pairs import persistence_pairs
+
+        with torch.cuda.device(device):
+            return persistence_pairs(filt, max_dim)
+
     mst_idx = gpu_boruvka_mst(
         filt.edge_i, filt.edge_j,
         torch.arange(filt.edge_i.numel(), dtype=torch.int32, device=device), filt.n,
@@ -304,6 +313,11 @@ def rips_apparent_pairs(
         vertices[apparent].to(torch.int32)[:, None],
         _edge_vertices(filt, ranks[apparent]),
     )]
+    if max_dim and device.type == "cuda":
+        from flash_ph.gpu_pairs import higher
+
+        with torch.cuda.device(device):
+            return result + higher(filt, max_dim)
     if max_dim >= 1:
         from flash_ph.reduce_h1_gpu import _h1_apparent_pairs
 
