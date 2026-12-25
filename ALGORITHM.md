@@ -99,6 +99,10 @@ each edge in both endpoint rows, with neighbours sorted by vertex index.
 
 ### Stage 2: Borůvka spanning forest and H0 pairs
 
+Diagram queries on graphs of up to 524,288 edges copy the ranked edges to the host
+and run Kruskal's algorithm there. Ranks are unique, so the forest is the same.
+Larger graphs and CUDA pair queries use the device algorithm below.
+
 Each component nominates its lowest-ranked crossing edge. Unique ranks
 make the distinct nominations a forest. In any proposed cycle, the
 highest-ranked edge would have a lower-ranked alternative at each endpoint.
@@ -233,7 +237,7 @@ graph, of at least 1,024 edges except for the last:
 5. Consecutive ranks can hold a whole clique, for example with tied distances, and then no edge finds support outside its block. If more than half of the edges survive, a second pass forms blocks by lower endpoint instead.
 
 The diagrams are exact, but the collapsed graph can keep more edges than
-the serial result. Graphs with at most 1,024 edges form a single block and
+the serial result. Graphs with at most 512 edges form a single block and
 are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
 and use giotto-ph's own collapse.
 

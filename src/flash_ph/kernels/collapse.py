@@ -109,7 +109,7 @@ def _postpone(
 
 
 def collapse_edges(
-    filt, *, rounds: int = 64, min_block: int = 1024,
+    filt, *, rounds: int = 64, min_block: int = 512,
 ) -> tuple[Tensor, Tensor, Tensor] | None:
     """Return (edge_i, edge_j, squared values) of a smaller flag filtration.
 
@@ -133,9 +133,9 @@ def collapse_edges(
     ranks = torch.arange(E, dtype=torch.int32, device=filt.edge_i.device)
     time = ranks.clone()
 
-    def launch(edges):
+    def launch(edges, where):
         out = torch.empty_like(edges)
-        time[edges] |= _BLOCKED
+        time[where] |= _BLOCKED
         _postpone[(edges.numel(),)](
             filt.edge_i, filt.edge_j, filt.vert_adj_ptr, filt.vert_adj_idx,
             filt.vert_adj_rank, time, out, edges,
@@ -143,10 +143,12 @@ def collapse_edges(
             num_warps=min(8, width // 32),
         )
         # A deleted edge must read as absent, also with the flag masked off.
-        time[edges] = torch.where(out < _NEVER, out, _ABSENT)
+        time[where] = out.masked_fill_(out >= _NEVER, _ABSENT)
 
     for end in range(E, 0, -block):
-        launch(ranks[max(0, end - block):end])
+        # A slice updates in place, without a costlier indexed scatter.
+        where = slice(max(0, end - block), end)
+        launch(ranks[where], where)
     kept = torch.where(time < _NEVER)[0]
     groups = triton.cdiv(E, block)
     if groups > 1 and kept.numel() > POOR_COLLAPSE * E:
@@ -154,6 +156,6 @@ def collapse_edges(
         sizes = group.bincount(minlength=groups).tolist()
         for edges in kept[group.argsort()].int().split(sizes):
             if edges.numel():
-                launch(edges)
+                launch(edges, edges)
         kept = torch.where(time < _NEVER)[0]
     return filt.edge_i[kept], filt.edge_j[kept], filt.edge_dist_sq[time[kept].long()]
