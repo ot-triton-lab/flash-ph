@@ -2,7 +2,7 @@
 
 ## 1. Background: Vietoris-Rips Persistent Homology
 
-Given a point cloud $X = \{x_1, \dots, x_n\} \subset \mathbb{R}^d$ and a threshold $\varepsilon > 0$, the **Vietoris-Rips complex** $\mathrm{VR}(X, \varepsilon)$ is the simplicial complex where a $k$-simplex $[v_0, \dots, v_k]$ is included iff all pairwise distances $d(v_i, v_j) < \varepsilon$ (strict inequality — this matches ripser's convention and flash-ph's implementation).
+Given a point cloud $X = \{x_1, \dots, x_n\} \subset \mathbb{R}^d$ and a threshold $\varepsilon > 0$, the **Vietoris-Rips complex** $\mathrm{VR}(X, \varepsilon)$ is the simplicial complex where a $k$-simplex $[v_0, \dots, v_k]$ is included iff all pairwise distances $d(v_i, v_j) < \varepsilon$. This strict cutoff excludes edges at exactly $\varepsilon$. Ripser uses an inclusive cutoff.
 
 **Persistent homology** tracks how homology groups $H_k$ change as $\varepsilon$ increases from 0 to some maximum threshold. Each topological feature (connected component, loop, void) is born at some $\varepsilon_b$ and dies at $\varepsilon_d$, recorded as a bar $(b, d)$ in the **persistence diagram**.
 
@@ -53,7 +53,7 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-flash-ph accelerates each stage of the Rips persistence pipeline:
+The automatic CUDA diagram pipeline uses GPU edge enumeration and forest construction. Higher-dimensional reduction can run on the CPU. Explicit GPU queries use the sparse column operations described in Section 8.
 
 ```
                     ┌─────────────────────────────────┐
@@ -61,13 +61,13 @@ flash-ph accelerates each stage of the Rips persistence pipeline:
                     └──────────────┬──────────────────┘
                                    │
                     ┌──────────────▼──────────────────┐
-         Stage 1    │   Triton Edge Kernel             │  O(n²/B) blocks
+         Stage 1    │   Triton Edge Kernel             │  O((n/B)²) tiles
                     │   threshold: dist² < ε²          │  sparse output
                     │   → E edges, CSR adjacency       │
                     └──────────────┬──────────────────┘
                                    │
                     ┌──────────────▼──────────────────┐
-         Stage 2    │   GPU Boruvka MST                │  O(E log n)
+         Stage 2    │   GPU Boruvka MST                │  O(log n) selection rounds
                     │   parallel union-find            │  → H0 diagram
                     └──────────────┬──────────────────┘
                                    │
@@ -96,44 +96,46 @@ flash-ph accelerates each stage of the Rips persistence pipeline:
 
 ### Stage 1: GPU Edge Enumeration
 
-**Problem**: enumerate all edges $(i,j)$ with $d(x_i, x_j) < \varepsilon$.
+Triton computes squared Euclidean distances in $32 \times 32$ tiles.
+Only entries with $i < j$ and $d(x_i,x_j)^2 < \varepsilon^2$ qualify.
+The kernel visits the upper triangle in row-major slabs of at most
+$2^{20}$ tiles. A slab can cover several rows or part of one wide row.
 
-**Naive approach** (ripser, giotto-ph): compute the full $n \times n$ distance matrix on CPU, then filter. Cost: $O(n^2 d)$ time, $O(n^2)$ memory.
+1. Count each tile's qualifying edges and sum the slab totals in int64 on the device.
+2. Read the total once and check the edge budget and CSR index capacity before allocating output.
+3. For a single slab, reuse its counts. For larger grids, recount each slab and scan its counts with the preceding slab's end offset. This keeps the offsets on device and preserves tile order.
+4. Skip empty tiles during emission. Within each remaining tile, a prefix scan assigns distinct output positions to qualifying pairs.
 
-**flash-ph approach**: Triton kernel with block-parallel enumeration.
+Sorting the edges gives their filtration ranks. A CSR adjacency table stores
+each edge in both endpoint rows, with neighbours sorted by vertex index.
 
-```
-For each block of B=128 source points:
-    For each block of B target points (j > i):
-        Compute B×B pairwise distances (GPU GEMM-like)
-        Mask: keep only dist² < threshold²
-        Compact and write surviving edges
-```
+### Stage 2: Borůvka spanning forest and H0 pairs
 
-Key properties:
-- **Never materializes the full distance matrix** — processes B×B tiles
-- **Threshold applied during enumeration** — output is already sparse
-- **GPU parallelism**: $\lceil n/B \rceil \times \lceil n/B \rceil$ blocks execute in parallel
-- At 5% density, this outputs 50K edges from 200M possible pairs — only the sparse result is stored
+Each component nominates its lowest-ranked crossing edge. Unique ranks
+make the distinct nominations a forest. In any proposed cycle, the
+highest-ranked edge would have a lower-ranked alternative at each endpoint.
 
-The output includes a **CSR adjacency structure** (row pointers + column indices + edge ranks), which is needed for triangle enumeration and apparent pair detection.
+Several nominated edges may try to merge the same higher-numbered root
+into different lower roots. A minimum reduction accepts one target at a
+time. After pointer jumping, the algorithm retries any nominated edges
+whose endpoints still differ. Only after all nominated edges have been
+contracted does the next selection round begin. Each active component
+merges with at least one other component, giving $O(\log n)$ selection
+rounds. Contraction within a round can take multiple passes. The algorithm
+stops when one component remains or no edge crosses between components.
 
-### Stage 2: GPU Boruvka MST (H0)
+For the H0 diagram, each forest edge contributes a finite death and each
+surviving component an infinite interval. Pair queries also need the
+identity of the dying vertex. The elder rule keeps the smallest vertex
+of each merged component. CPU queries replay the forest in rank order.
 
-H0 persistence is equivalent to computing a minimum spanning tree — each MST edge merges two components, creating a persistence bar.
-
-**CPU approach** (Kruskal): sort edges, process one at a time with union-find. Inherently serial: $O(E \log E)$.
-
-**GPU Boruvka** (flash-ph):
-
-```
-Repeat until one component remains:
-    1. For each component, find the lightest outgoing edge (parallel scan)
-    2. Merge components along selected edges (parallel union-find)
-    3. Record merging events as H0 bars
-```
-
-Each round processes all components in parallel. Boruvka needs $O(\log n)$ rounds, each doing $O(E)$ work in parallel. The result is equivalent to Kruskal but exploits GPU parallelism.
+CUDA pair queries split the sorted forest edges into progressively
+smaller ranges. At each level the endpoints represent the oldest vertices
+after all edges before their range. Contracting the left half updates the
+endpoints in the right half only. A distinct offset per range lets these
+contractions run together. At singleton ranges the larger representative
+dies at that edge. If every larger endpoint is distinct, the algorithm
+can assign those deaths directly.
 
 ### Stage 3a: Triton Triangle Enumeration
 
@@ -188,15 +190,15 @@ For each non-apparent edge e (in reverse filtration order):
         e is an essential feature (never killed)
 ```
 
-The XOR operation is implemented via sorted merge (Numba `_sorted_merge_xor`). This is the only serial bottleneck, but it only processes ~2% of columns.
+The Numba reducer combines sorted supports by symmetric difference. Its output arrays are sized to the supplied column order, so each chunk retains storage proportional to its own length.
 
 **Adaptive time-budget fallback** (`backend='auto'`): the reduction cost per column is topology-dependent and unpredictable — O(3) manifolds in d=9 can have columns that take 6000ms each while sphere data takes 0.25ms/column. Since no static metric predicts this, flash-ph uses time-budget monitoring:
 
 1. Estimate giotto-ph cost: `E × _GIOTTO_US_PER_EDGE` (calibrated at ~7 μs/edge on A100)
-2. Process residual columns in chunks of 100
-3. Each Numba call gets a time budget equal to the remaining giotto-ph estimate
+2. For estimates below 200 ms, use one unbudgeted call. Otherwise process up to 100 residual columns per chunk.
+3. Divide the remaining estimate across remaining chunks, with a 300 ms floor per chunk.
 4. Within Numba, `time.perf_counter()` is checked every 100 XOR iterations via `objmode`
-5. If the budget is exceeded mid-column, abort and fall back to giotto-ph for the full H1
+5. Fall back to giotto-ph for the full H1 if a column times out or cumulative chunk time exceeds the estimate.
 
 This catches catastrophically expensive columns that no external post-call check can detect.
 
@@ -218,14 +220,14 @@ The key: GPU edge enumeration produces a **pre-thresholded sparse COO matrix** t
 
 | Stage | CPU (ripser) | flash-ph | Improvement |
 |-------|-------------|----------|-------------|
-| Edge enumeration | $O(n^2 d)$ | $O(n^2 d / B^2)$ parallel | $B^2$ GPU blocks |
-| H0 (MST) | $O(E \log E)$ serial | $O(E \log n)$ with $O(E)$ parallelism | GPU parallel |
+| Edge enumeration | $O(n^2 d)$ | $O(n^2 d)$ total work | $B \times B$ tiles with bounded workspace |
+| H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
 | Triangle enumeration | implicit | $O(E \cdot \bar{d})$ parallel | GPU parallel |
 | Apparent pairs | $O(E)$ serial | $O(E)$ GPU scatter/search | GPU-parallel |
 | Residual reduction | $O(E_{res} \cdot \bar{c})$ | same (CPU), adaptive fallback | Only ~2% of $E$ |
 
 Where:
-- $B$ = block size for edge enumeration (128)
+- $B$ = block size for edge enumeration (32)
 - $B_E$ = edges per Triton program for apparent pairs (128)
 - $\bar{d}$ = average vertex degree
 - $\bar{c}$ = average column density in reduction
@@ -234,7 +236,7 @@ Where:
 ### Where flash-ph Wins and Loses
 
 **Wins** (sparse regime, density < 30%):
-- GPU edge enumeration dominates: $O(n^2/B^2)$ parallel vs $O(n^2)$ serial
+- The GPU evaluates many distance tiles concurrently and emits only qualifying edges.
 - Apparent pair detection is embarrassingly parallel
 - Boruvka MST has $O(E)$ parallelism per round
 - Sparse COO handoff means giotto-ph starts from fewer simplices
@@ -249,19 +251,22 @@ Where:
 
 ## 5. Correctness Guarantees
 
-### Exact Parity with Ripser
+### Diagram comparisons with Ripser
 
-flash-ph produces **identical** persistence diagrams to ripser (verified across 44+ test configurations). This is not approximate — the same bars, same birth/death values, to floating-point precision.
+The persistence benchmark checks each timed cloud against Ripser, outside
+the timing window. For each dimension it compares positive-length finite
+intervals and the births of infinite intervals separately. Both groups must
+match one-to-one, including multiplicity, with an absolute endpoint tolerance
+of `1e-4`. Exactly zero-length bars are excluded from this comparison. They
+remain available in simplex pair queries.
 
-The parity comes from:
-1. Same mathematical framework: Vietoris-Rips with $\mathbb{Z}/2\mathbb{Z}$ coefficients
-2. Same algorithmic structure: cohomology reduction with apparent pairs
-3. A face-compatible simplex order that refines the filtration values
-4. Careful floating-point handling: `float32` throughout (matching ripser's default)
+This tolerance applies to interval endpoints only. An edge at the cutoff
+can change the graph and its Betti numbers. For tests involving exact
+threshold ties, give the reference the same strictly filtered graph.
 
 ### Threshold and Essential Bars
 
-When computing with a finite threshold $\varepsilon$, features whose death time exceeds $\varepsilon$ appear as **essential bars** (death = $\infty$). These represent:
+When computing with a finite threshold $\varepsilon$, features born below $\varepsilon$ whose death time is at or above $\varepsilon$ appear as **essential bars** (death = $\infty$). These represent:
 - H0: connected components that persist beyond $\varepsilon$ (always exactly 1 for a connected point cloud)
 - H1: loops that are never filled by triangles within the threshold
 - H2: voids that are never filled by tetrahedra within the threshold
@@ -277,19 +282,23 @@ For the Clifford torus $T^2 \subset \mathbb{R}^4$ with $n=500$:
 
 ### GPU Memory
 
-The dominant GPU allocations:
-- Edge arrays: $3E$ tensors (edge_i, edge_j, edge_dist_sq) — $O(E)$
-- CSR adjacency: $O(n + E)$
-- Triangle arrays: $4T$ tensors — $O(T)$
-- Apparent pair workspace: $O(E)$
+The explicit tile count and prefix buffers each hold at most $2^{20}+1$
+int32 entries, including the carry between slabs. Together these buffers
+use at most **8 MiB plus 8 bytes**. This bound excludes framework scratch
+space, inputs, outputs and downstream allocations.
 
-Total GPU memory: $O(E + T)$. For $n=20K$ at moderate threshold: ~50MB.
+The edge list and CSR adjacency require $O(n+E)$ storage. Native H1
+enumeration also stores four int32 arrays of length $T$ and a cofacet
+table with $3T$ entries. Explicit CUDA reduction has additional costs for
+sparse supports, simplex keys and requested outputs.
 
 ### CPU Memory
 
-- COO sparse matrix (for giotto-ph): $O(E)$
-- giotto-ph internal: $O(E + T)$ for reduction
-- Numba residual buffers: $O(E_{res} \cdot \bar{c})$
+The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
+In chunked native H1 reduction the accumulated output buffers scale with
+the number of residual columns. The hash table, pivot pool and scratch
+columns have separate capacities. Exceeding the native pool or column
+capacity raises `MemoryError`.
 
 ### CUDA reduction tradeoffs
 
@@ -299,7 +308,12 @@ operations. Their cost depends on the number of unresolved pivots, the
 length of dependent chains, and the size of intermediate supports.
 A small residual problem may be dominated by kernel launches.
 
-### Scaling Limits (A100-80GB, automatic H0+H1 diagrams)
+### Historical scaling results (A100-80GB, automatic H0+H1 diagrams)
+
+These timings and memory measurements predate the bounded edge slabs,
+full forest contraction and explicit sparse CUDA reduction. They describe
+the earlier automatic diagram pipeline. Measure the current implementation
+on the target GPU before using these figures for capacity planning.
 
 flash-ph targets $d \geq 4$ where Alpha complexes are unavailable. The practical ceiling depends critically on **graph density**, which in turn depends on the interplay between the data geometry and the threshold.
 
@@ -351,11 +365,10 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. **Triangle safety limit**: `max_triangles=10M` by default. Fires when the threshold produces a dense graph. Configurable via parameter.
-3. **GPU memory**: dominant allocations are edge arrays ($3E$ tensors), CSR adjacency ($O(n+E)$), and triangle arrays ($4T$ tensors). At $n=1M$ $d=4$ with sparse threshold, this reaches 26GB.
-4. **Practical ceiling**: $n \times \text{density}$ determines tractability. At 0.01% density, $n = 1M$ produces 2.3M edges (5 seconds). At 23% density, $n = 2K$ produces 42M triangles (infeasible).
+2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to Triton, CPU Numba and the Numba fallback for degrees above 4,096. The CUDA link scanner and giotto-ph follow separate paths.
+3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
-## 7. Roofline Analysis (A100-80GB)
+## 7. Historical roofline analysis (A100-80GB, automatic backend)
 
 The A100-80GB has peak FP32 throughput of 19.5 TFLOPS and memory bandwidth of 2.0 TB/s, giving a **ridge point of 9.75 FLOP/byte**. Operations below this arithmetic intensity (AI) are memory-bound; above it, compute-bound.
 
@@ -419,14 +432,17 @@ The A100-80GB has peak FP32 throughput of 19.5 TFLOPS and memory bandwidth of 2.
 | Apparent pairs | scatter_reduce atomics | Warp-level reduction, deterministic merge |
 | Residual reduction | Serial pivot chains (CPU) | **SpecSeq++ GPU parallel reduction** |
 
-Use the CUDA benchmark to measure reduction time and memory on a given
-input. The automatic backend estimates above concern the hybrid pipeline.
+Use `python -m flash_ph.bench.bench_gpu_pairs` to measure end-to-end CUDA query time and peak additional PyTorch allocation on the target GPU.
 
 ## 8. Numerical Considerations
 
 ### Float32 Throughout
 
-flash-ph uses `float32` for all distance computations, matching ripser's default. This means:
+flash-ph converts input coordinates to `float32`. Edge enumeration and
+the threshold helpers use direct coordinate differences to avoid losing
+small distances through cancellation at large offsets. Coordinates that
+round to the same float32 value during conversion remain indistinguishable.
+
 - Edge distances are `sqrt(float32)` — precision to ~7 decimal digits
 - A stable sort resolves equal squared distances using the packed edge key.
 - Floating-point rounding near a threshold can affect edge inclusion.
@@ -532,7 +548,7 @@ Computes PH on millions of points by flooding a Delaunay triangulation of a smal
 
 ### 8.8 Differentiable PH — TopologyLayer, torchph
 
-PyTorch layers that backpropagate through persistence diagrams. Not about speed per se, but about making PH usable in end-to-end gradient-based learning. flash-ph's kernels fall back to differentiable PyTorch when `requires_grad=True`, enabling integration.
+TopologyLayer and torchph support backpropagation through persistence diagrams. flash-ph accepts tensors with `requires_grad=True` and computes diagrams, simplex pairs, decompositions and threshold estimates with autograd disabled. These outputs provide no gradient path to the input.
 
 - Brüel-Gabrielsson, R. et al. "A Topology Layer for Machine Learning." *AISTATS*, 2020.
 - Hofer, C. et al. "torchph: PyTorch extensions for persistent homology."

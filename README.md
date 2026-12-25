@@ -105,7 +105,11 @@ pairs = rips_persistence_pairs(x, 2.0, max_dim=2)
 apparent = rips_apparent_pairs(x, 2.0, max_dim=2)
 ```
 
-CUDA pair queries use Triton to intersect sorted neighbour lists and find
+CUDA H0 pairs use the ranked spanning forest. The algorithm contracts
+earlier edge ranges to identify the oldest component on each side of
+a merge. This avoids reducing a sparse boundary column for every H0 death.
+
+Higher-dimensional CUDA pair queries use Triton to intersect sorted neighbour lists and find
 the first qualifying cofacet. The apparent query ends there. Full pairs
 use those pivots implicitly, skip provably dependent columns, and reduce
 the remaining candidates in batches of at most 65,536 columns. The
@@ -124,9 +128,11 @@ zero-length pairs, about 4.64 GB for the two output tensors alone.
 
 To measure median wall time and peak additional PyTorch allocation on
 your GPU, run `python -m flash_ph.bench.bench_gpu_pairs --points 40`.
-Add `--intervals-only` to skip the vertex tables. Use
-`TRITON_INTERPRET=1 python -m pytest -q src/flash_ph/testing/test_gpu_pairs.py`
-for CPU interpreter checks with Triton installed.
+Add `--intervals-only` to skip the vertex tables. With Triton installed, check the edge and pair kernels on CPU using
+
+```bash
+TRITON_INTERPRET=1 python -m pytest -q src/flash_ph/testing/test_edge_tiles.py src/flash_ph/testing/test_gpu_pairs.py
+```
 
 ### Sparse boundary decomposition
 
@@ -166,7 +172,9 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 - `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`) and requires n < 65536.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
-- **Input**: accepts NumPy arrays or PyTorch tensors. NumPy inputs are automatically converted and moved to CUDA if available.
+- **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
+- **Autograd** is disabled for persistence queries. Tensors with `requires_grad=True` are accepted and the returned diagrams are detached.
+- **Cutoffs** accept nonnegative values, including positive infinity. The threshold helpers use direct differences within each distance tile to reduce cancellation at large coordinate offsets.
 - **GPU (CUDA) required** for speed. CPU fallback is available but not the target use case.
 
 ## Choosing `max_edge_length`
@@ -182,7 +190,8 @@ In high dimensions, pairwise distances concentrate around their mean, so `auto_t
 
 For persistence diagrams, the execution path depends on the device and dimension.
 
-- **H0** uses the Borůvka spanning forest with edge ranks as weights.
+- **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
+- **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root.
 - **Automatic CUDA diagrams** use adaptive Numba or giotto-ph for H1, and giotto-ph with edge collapse for H1 + H2. CPU diagrams use giotto-ph for the higher dimensions.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
@@ -190,7 +199,32 @@ All Triton kernels pay a one-time JIT compilation cost on first invocation (see 
 
 ## Benchmarks
 
-flash-ph targets **high-dimensional point clouds (d > 3)** where distance concentration keeps the Rips graph sparse and the GPU pipeline excels. All timings on A100-80GB, computing H0+H1+H2. Parity: exact match with ripser on every configuration.
+### Comparing H2 backends at fixed density
+
+```bash
+python -m flash_ph.bench.bench_crossover --density 0.23 --points 64 128 256 512
+```
+
+This compares CPU diagrams, CUDA `auto` with giotto-ph reduction, and
+CUDA `gpu` with sparse reduction on nested Clifford torus samples. The
+benchmark checks intervals against the CPU result, reports median time
+after warm-up and measures peak additional PyTorch allocation on CUDA.
+Each row includes actual edge density and full graph clique counts.
+Pruning can avoid processing many of those cliques. The fastest backend
+depends on the input, memory available and reduction work.
+
+Use `--cutoff 1.1` in place of `--density 0.23` to hold the scale fixed.
+Use `--cpu-only` for the CPU baseline and counts. Start small. Density
+selection uses pairwise distances on CPU and counting visits every triangle
+outside the timed region.
+
+### Historical end-to-end measurements
+
+The following A100-80GB results used the earlier automatic H0+H1+H2
+pipeline and an eight-thread giotto-ph baseline. They predate the bounded
+edge workspace, explicit GPU reduction and current parity checks. Cutoffs
+change with point count, so graph density and the number of higher simplices
+also change.
 
 | Config | Threshold | flash-ph | ripser | giotto-ph | vs ripser | vs giotto-ph |
 |--------|-----------|----------|--------|-----------|-----------|--------------|
@@ -203,9 +237,16 @@ flash-ph targets **high-dimensional point clouds (d > 3)** where distance concen
 | n=500 d=50 | 8.0 | 21 ms | 24 ms | 134 ms | 1.1x | 6.2x |
 | n=1K d=50 | 7.5 | 17 ms | 35 ms | 158 ms | 2.0x | 9.2x |
 
-Ripser: CPU, full O(n^2) distance matrix. Giotto-ph: CPU, 8 threads, sparse radius-neighbor input.
+The current comparison scripts give each baseline the same point cloud.
+The giotto-ph baseline uses `n_threads=-1` and edge collapse, matching
+the reduction settings of the automatic H2 backend. Each timed result is
+checked against Ripser outside the timing window. The checks preserve
+multiplicity, compare finite endpoints and essential births with absolute
+tolerance `1e-4`, and ignore only exact diagonal bars. At a cutoff tie,
+Ripser can include an edge that flash-ph excludes. Use identical prefiltered
+graphs to isolate reduction parity in that case.
 
-### Scaling (H0+H1, A100-80GB)
+### Historical scaling (H0+H1, A100-80GB)
 
 How large can flash-ph go? The practical limit is **n x graph density**, not n alone. flash-ph targets d >= 4, where Alpha complexes are unavailable and Rips is the standard approach.
 
@@ -240,13 +281,13 @@ In d >= 10, distance concentration keeps the Rips graph naturally sparse at mode
 
 On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E grows as O(n²) at any topology-preserving threshold. This is a fundamental limitation of Rips complexes, not specific to flash-ph — ripser and giotto-ph hit the same wall. For large-scale manifold data, use the **Flood complex** (available in flash-tda) or **Alpha complex** (d <= 3) instead.
 
-**Hard limits:**
+**Implementation limits and historical examples**
 
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Triangle count | < 10M (default) | `max_triangles` safety limit (configurable) |
-| GPU memory | ~80GB (A100) | Edge + triangle + CSR arrays scale with E and T |
+| Native H1 enumeration | ≤ 10,000,000 triangles | Internal default for adaptive CUDA H1 and CPU persistence-pair queries through H1 or H2, including Numba fallback. The explicit GPU link scanner has separate limits. |
+| GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |
 
@@ -279,7 +320,7 @@ and the exact pruning criterion.
 
 The first call to `rips_persistence` pays Triton and Numba JIT compilation costs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
 
-## Reproduce Results
+## Run the current benchmarks
 
 ```bash
 pip install -e ".[dev]"
