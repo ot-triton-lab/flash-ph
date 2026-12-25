@@ -4,45 +4,14 @@ import torch
 import numpy as np
 
 from flash_ph import rips_persistence, auto_threshold, enclosing_radius, RipsComplex
+from flash_ph.bench.parity import compare_diagrams
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def _compare_diagrams(gpu_dgm, ripser_dgm, atol=1e-4):
-    """Compare GPU and ripser diagrams after filtering and sorting."""
-    # Filter to finite bars with positive persistence
-    gpu_finite = gpu_dgm[torch.isfinite(gpu_dgm[:, 1])]
-    if gpu_finite.numel() > 0:
-        gpu_pos = gpu_finite[(gpu_finite[:, 1] - gpu_finite[:, 0]) > 1e-10]
-    else:
-        gpu_pos = gpu_finite
-
-    rip_finite_mask = np.isfinite(ripser_dgm[:, 1])
-    rip_finite = ripser_dgm[rip_finite_mask]
-    if rip_finite.shape[0] > 0:
-        rip_pos = rip_finite[(rip_finite[:, 1] - rip_finite[:, 0]) > 1e-10]
-    else:
-        rip_pos = rip_finite
-
-    # Sort by birth then death
-    if gpu_pos.shape[0] > 0:
-        sort_idx = torch.argsort(gpu_pos[:, 0] * 1e6 + gpu_pos[:, 1])
-        gpu_sorted = gpu_pos[sort_idx].cpu()
-    else:
-        gpu_sorted = gpu_pos.cpu()
-
-    if rip_pos.shape[0] > 0:
-        sort_idx = np.argsort(rip_pos[:, 0] * 1e6 + rip_pos[:, 1])
-        rip_sorted = torch.tensor(rip_pos[sort_idx], dtype=torch.float32)
-    else:
-        rip_sorted = torch.tensor(rip_pos, dtype=torch.float32)
-
-    assert gpu_sorted.shape == rip_sorted.shape, (
-        f"Shape mismatch: GPU {gpu_sorted.shape} vs ripser {rip_sorted.shape}"
-    )
-
-    if gpu_sorted.numel() > 0:
-        torch.testing.assert_close(gpu_sorted, rip_sorted, atol=atol, rtol=1e-4)
+    ok, count, error = compare_diagrams(gpu_dgm, ripser_dgm, atol=atol)
+    assert ok, f"Diagram mismatch, count={count}, maxerr={error}"
 
 
 # ---------------------------------------------------------------------------

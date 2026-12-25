@@ -21,6 +21,8 @@ import time
 import numpy as np
 import torch
 
+from flash_ph.bench.parity import check_parity, compare_diagrams as _compare_diagrams
+
 
 NREPS = 3
 NWARMUP = 1
@@ -91,46 +93,6 @@ CONFIGS = [
 # Parity check vs CPU Ripser
 # ---------------------------------------------------------------------------
 
-def _compare_diagrams(gpu_dgm, ref_dgm, atol=1e-4):
-    """Compare GPU and reference diagrams. Returns (ok, count_str, maxerr)."""
-    # Filter to finite bars with positive persistence
-    gpu_fin = gpu_dgm[torch.isfinite(gpu_dgm[:, 1])]
-    if gpu_fin.numel() > 0:
-        gpu_pos = gpu_fin[(gpu_fin[:, 1] - gpu_fin[:, 0]) > 1e-10]
-    else:
-        gpu_pos = gpu_fin
-
-    ref_fin = ref_dgm[np.isfinite(ref_dgm[:, 1])]
-    if ref_fin.shape[0] > 0:
-        ref_pos = ref_fin[(ref_fin[:, 1] - ref_fin[:, 0]) > 1e-10]
-    else:
-        ref_pos = ref_fin
-
-    # Sort by (birth, death)
-    if gpu_pos.shape[0] > 0:
-        gpu_np = gpu_pos.cpu().numpy()
-        idx = np.lexsort((gpu_np[:, 1], gpu_np[:, 0]))
-        gpu_sorted = gpu_np[idx]
-    else:
-        gpu_sorted = gpu_pos.cpu().numpy()
-
-    if ref_pos.shape[0] > 0:
-        idx = np.lexsort((ref_pos[:, 1], ref_pos[:, 0]))
-        ref_sorted = ref_pos[idx]
-    else:
-        ref_sorted = ref_pos
-
-    if gpu_sorted.shape != ref_sorted.shape:
-        return False, f"{gpu_sorted.shape[0]}/{ref_sorted.shape[0]}", float("inf")
-
-    if gpu_sorted.size > 0:
-        maxerr = float(np.max(np.abs(gpu_sorted - ref_sorted)))
-    else:
-        maxerr = 0.0
-
-    return maxerr < atol, str(gpu_sorted.shape[0]), maxerr
-
-
 def run_parity():
     """Parity checks against CPU Ripser on all standard datasets."""
     import ripser
@@ -166,9 +128,10 @@ def run_parity():
         result = ripser.ripser(pts_np, maxdim=max_dim, thresh=effective_thresh)
 
         for dim in range(max_dim + 1):
-            ok, count_str, maxerr = _compare_diagrams(
+            ok, count, maxerr = _compare_diagrams(
                 dgms[dim], result["dgms"][dim]
             )
+            count_str = str(count) if isinstance(count, int) else f"{count[0]}/{count[1]}"
             status = "PASS" if ok else "FAIL"
             if not ok:
                 all_ok = False
@@ -200,13 +163,7 @@ def run_benchmark():
     except ImportError:
         has_giotto = False
 
-    try:
-        from scipy.spatial.distance import pdist, squareform
-        has_scipy = True
-    except ImportError:
-        has_scipy = False
-
-    ncores = 8
+    from scipy.spatial.distance import pdist
 
     # Global warm-up: compile Triton kernels for high-d paths
     for wn, wd, wt in [(100, 4, 2.0), (100, 9, 3.0), (50, 16, 5.0)]:
@@ -221,14 +178,15 @@ def run_benchmark():
     _warmup_np = np.random.randn(100, 4).astype(np.float32)
     ripser.ripser(_warmup_np, maxdim=2, thresh=2.0)
     if has_giotto:
-        ripser_parallel(_warmup_np, maxdim=2, thresh=2.0, n_threads=ncores)
+        ripser_parallel(_warmup_np, maxdim=2, thresh=2.0,
+                        n_threads=-1, collapse_edges=True)
 
     print("=" * 80)
     print("PERFORMANCE: standard TDA datasets (flash-ph vs Ripser vs Giotto-ph)")
     print(f"  GPU: {torch.cuda.get_device_name()}")
     print(f"  max_dim=2 (H0+H1+H2)")
     if has_giotto:
-        print(f"  Giotto-ph: {ncores} CPU threads")
+        print("  Giotto-ph uses n_threads=-1 and edge collapse")
     print(f"  Repetitions: {NREPS} (median), warm-up: {NWARMUP}")
     print("=" * 80)
 
@@ -246,14 +204,8 @@ def run_benchmark():
         pts_np = gen_fn()
 
         # Effective threshold
-        if thresh is None and has_scipy:
+        if thresh is None:
             effective_thresh = float(pdist(pts_np).max()) + 1e-3
-        elif thresh is None:
-            # Fallback: brute force max pairwise distance
-            pts_t = torch.from_numpy(pts_np)
-            dists = torch.cdist(pts_t, pts_t)
-            effective_thresh = float(dists.max().item()) + 1e-3
-            del pts_t, dists
         else:
             effective_thresh = thresh
 
@@ -270,18 +222,8 @@ def run_benchmark():
             torch.cuda.synchronize()
             ripser.ripser(pts_np, maxdim=max_dim, thresh=effective_thresh)
             if has_giotto:
-                if has_scipy:
-                    dm = squareform(pdist(pts_np))
-                    ripser_parallel(
-                        dm, maxdim=max_dim, thresh=effective_thresh,
-                        metric="precomputed", collapse_edges=True,
-                        n_threads=ncores,
-                    )
-                else:
-                    ripser_parallel(
-                        pts_np, maxdim=max_dim, thresh=effective_thresh,
-                        n_threads=ncores,
-                    )
+                ripser_parallel(pts_np, maxdim=max_dim, thresh=effective_thresh,
+                                n_threads=-1, collapse_edges=True)
 
         # Timed runs
         times_rip = []
@@ -294,7 +236,7 @@ def run_benchmark():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            rips_persistence(
+            dgms = rips_persistence(
                 pts_cuda, max_edge_length=effective_thresh,
                 max_dim=max_dim,
             )
@@ -304,26 +246,24 @@ def run_benchmark():
             # Ripser
             gc.collect()
             t0 = time.perf_counter()
-            ripser.ripser(pts_np, maxdim=max_dim, thresh=effective_thresh)
+            rip = ripser.ripser(pts_np, maxdim=max_dim, thresh=effective_thresh)
             times_rip.append(time.perf_counter() - t0)
+            reference = rip["dgms"]
+            del rip
+            check_parity(dgms, reference, f"flash-ph {name}")
+            del dgms
 
             # Giotto-ph
             if has_giotto:
                 gc.collect()
                 t0 = time.perf_counter()
-                if has_scipy:
-                    dm = squareform(pdist(pts_np))
-                    ripser_parallel(
-                        dm, maxdim=max_dim, thresh=effective_thresh,
-                        metric="precomputed", collapse_edges=True,
-                        n_threads=ncores,
-                    )
-                else:
-                    ripser_parallel(
-                        pts_np, maxdim=max_dim, thresh=effective_thresh,
-                        n_threads=ncores,
-                    )
+                gio = ripser_parallel(
+                    pts_np, maxdim=max_dim, thresh=effective_thresh,
+                    n_threads=-1, collapse_edges=True,
+                )
                 times_gio.append(time.perf_counter() - t0)
+                check_parity(gio["dgms"], reference, f"giotto-ph {name}")
+                del gio
 
         t_flash = _median(times_flash)
         t_rip = _median(times_rip)
@@ -373,8 +313,7 @@ def main():
 
     ok = run_parity()
     if not ok:
-        print("PARITY FAILED -- skipping performance benchmark.")
-        return
+        raise SystemExit("Parity failed. Skipping performance benchmark.")
 
     run_benchmark()
 

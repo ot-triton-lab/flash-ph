@@ -3,7 +3,7 @@
 The Clifford torus is (cos θ, sin θ, cos φ, sin φ)/√2 — a flat torus
 embedded in S^3 ⊂ R^4. Expected topology: H0=Z, H1=Z², H2=Z.
 
-Compares: flash-ph (GPU) vs ripser (CPU) vs giotto-ph (CPU, 8 threads).
+Compares: flash-ph (GPU) vs ripser (CPU) vs giotto-ph (CPU, all threads and edge collapse).
 
 Usage:
     conda activate flash-tda
@@ -16,6 +16,8 @@ import time
 import threading
 import numpy as np
 import torch
+
+from flash_ph.bench.parity import check_parity, compare_diagrams as _compare_diagrams
 
 
 NREPS = 5
@@ -84,43 +86,6 @@ def clifford_torus(n, noise=0.02, seed=42):
     return pts.astype(np.float32)
 
 
-def _compare_diagrams(gpu_dgm, ref_dgm, atol=1e-4):
-    """Compare GPU and reference diagrams. Returns (ok, count, maxerr)."""
-    gpu_fin = gpu_dgm[torch.isfinite(gpu_dgm[:, 1])]
-    if gpu_fin.numel() > 0:
-        gpu_pos = gpu_fin[(gpu_fin[:, 1] - gpu_fin[:, 0]) > 1e-10]
-    else:
-        gpu_pos = gpu_fin
-
-    ref_fin = ref_dgm[np.isfinite(ref_dgm[:, 1])]
-    if ref_fin.shape[0] > 0:
-        ref_pos = ref_fin[(ref_fin[:, 1] - ref_fin[:, 0]) > 1e-10]
-    else:
-        ref_pos = ref_fin
-
-    if gpu_pos.shape[0] > 0:
-        idx = torch.argsort(gpu_pos[:, 0] * 1e6 + gpu_pos[:, 1])
-        gpu_sorted = gpu_pos[idx].cpu().numpy()
-    else:
-        gpu_sorted = gpu_pos.cpu().numpy()
-
-    if ref_pos.shape[0] > 0:
-        idx = np.argsort(ref_pos[:, 0] * 1e6 + ref_pos[:, 1])
-        ref_sorted = ref_pos[idx]
-    else:
-        ref_sorted = ref_pos
-
-    if gpu_sorted.shape != ref_sorted.shape:
-        return False, (gpu_sorted.shape[0], ref_sorted.shape[0]), float("inf")
-
-    if gpu_sorted.size > 0:
-        maxerr = float(np.max(np.abs(gpu_sorted - ref_sorted)))
-    else:
-        maxerr = 0.0
-
-    return maxerr < atol, gpu_sorted.shape[0], maxerr
-
-
 def run_parity(configs):
     """Parity checks against CPU Ripser on Clifford torus."""
     import ripser
@@ -170,11 +135,11 @@ def run_benchmark(configs):
     except ImportError:
         has_giotto = False
 
-    ncores = 8
-
     print("=" * 95)
     print("PERFORMANCE: flash-ph GPU vs Ripser vs Giotto-ph  (Clifford torus T² ⊂ R⁴, H0+H1+H2)")
     print(f"  GPU: {torch.cuda.get_device_name()}")
+    if has_giotto:
+        print("  Giotto-ph uses n_threads=-1 and edge collapse")
     print(f"  Repetitions: {NREPS} (median), warm-up: {NWARMUP}")
     print("=" * 95)
 
@@ -201,7 +166,8 @@ def run_benchmark(configs):
             torch.cuda.synchronize()
             ripser.ripser(pts_np, maxdim=max_dim, thresh=thresh)
             if has_giotto:
-                ripser_parallel(pts_np, maxdim=max_dim, thresh=thresh, n_threads=ncores)
+                ripser_parallel(pts_np, maxdim=max_dim, thresh=thresh,
+                                n_threads=-1, collapse_edges=True)
             del pts_gpu
             gc.collect()
             torch.cuda.empty_cache()
@@ -232,23 +198,30 @@ def run_benchmark(configs):
             if rep == 0:
                 h1_count = dgms[1].shape[0] if len(dgms) > 1 else 0
                 h2_count = dgms[2].shape[0] if len(dgms) > 2 else 0
-            del dgms, pts_gpu
+            del pts_gpu
+            case = f"torus n={n}, cutoff={thresh}, seed={42 + rep}"
 
             # --- CPU Ripser ---
             pts_rip = pts_np.copy()
-            _, t_rip, mem_rip = _run_with_peak_rss(
+            rip, t_rip, mem_rip = _run_with_peak_rss(
                 ripser.ripser, pts_rip, maxdim=max_dim, thresh=thresh)
             times_rip.append(t_rip)
             peak_rip_mb = max(peak_rip_mb, mem_rip)
+            reference = rip["dgms"]
+            del rip
+            check_parity(dgms, reference, f"flash-ph {case}")
+            del dgms
 
             # --- Giotto-ph ---
             if has_giotto:
                 pts_gio = pts_np.copy()
-                _, t_gio, mem_gio = _run_with_peak_rss(
+                gio, t_gio, mem_gio = _run_with_peak_rss(
                     ripser_parallel, pts_gio, maxdim=max_dim, thresh=thresh,
-                    n_threads=ncores)
+                    n_threads=-1, collapse_edges=True)
                 times_gio.append(t_gio)
                 peak_gio_mb = max(peak_gio_mb, mem_gio)
+                check_parity(gio["dgms"], reference, f"giotto-ph {case}")
+                del gio
 
         t_rip = _median(times_rip)
         t_flash = _median(times_flash)
@@ -313,8 +286,7 @@ def main():
     parity_configs = [(n, t, md) for n, t, md in configs[:4]]
     ok = run_parity(parity_configs)
     if not ok:
-        print("PARITY FAILED -- skipping performance benchmark.")
-        return
+        raise SystemExit("Parity failed. Skipping performance benchmark.")
 
     run_benchmark(configs)
 
