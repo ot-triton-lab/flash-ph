@@ -217,7 +217,7 @@ def _general_cohomology_reduce_v2(
     pre_hm_keys, pre_hm_vals, pre_hm_cap,
     pre_pool_data, pre_piv_start, pre_piv_length,
     pre_pool_ptr, pre_num_piv,
-    order,                  # (K,) int32 — np.argsort(col_ranks)[::-1]
+    order,                  # Column indices in descending filtration rank
     budget_s=0.0,           # time budget in seconds (0 = unlimited)
     return_all_pairs=False,
 ):
@@ -227,9 +227,8 @@ def _general_cohomology_reduce_v2(
     pre-loaded into the hash map + pool. This kernel only processes residual
     (non-apparent, non-skipped) columns.
 
-    ``order`` must be ``np.argsort(col_ranks)[::-1]``, pre-computed by the
-    caller.  Accepting it as a parameter allows callers that invoke this
-    function repeatedly (chunked budget reduction) to sort once.
+    ``order`` is the full descending rank order or a chunk of its residual
+    columns. Chunks share the pivot state and each return their own results.
 
     If ``budget_s > 0``, the function checks ``time.perf_counter()`` every
     100 XOR iterations.  When the budget is exceeded, it returns early with
@@ -240,11 +239,13 @@ def _general_cohomology_reduce_v2(
     """
     K = col_ranks.shape[0]
 
-    # Output buffers
-    pair_births = np.empty(K, dtype=np.int32)
-    pair_deaths = np.empty(K, dtype=np.int32)
-    ess_births = np.empty(K, dtype=np.int32)
-    all_pivots = np.empty(K, dtype=np.int32)
+    # Returned slices retain their backing arrays until chunks are joined.
+    # Each visited column can contribute at most one entry per output.
+    n_order = order.shape[0]
+    pair_births = np.empty(n_order, dtype=np.int32)
+    pair_deaths = np.empty(n_order, dtype=np.int32)
+    ess_births = np.empty(n_order, dtype=np.int32)
+    all_pivots = np.empty(n_order, dtype=np.int32)
     n_pairs = 0
     n_ess = 0
     n_all_piv = 0
@@ -272,7 +273,6 @@ def _general_cohomology_reduce_v2(
         with objmode(t_start='float64'):
             t_start = time.perf_counter()
 
-    n_order = order.shape[0]
     for ki in range(n_order):
         idx = order[ki]
         if skip_mask[idx]:

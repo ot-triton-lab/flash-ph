@@ -324,7 +324,7 @@ def triangle_enumerate(
         rv0, rv1, rv2, rmr = _enumerate_rips_triangles(
             edge_i.cpu().numpy(), edge_j.cpu().numpy(),
             adj_ptr.cpu().numpy(), adj_idx.cpu().numpy(),
-            adj_rank.cpu().numpy(), E,
+            adj_rank.cpu().numpy(), E, max_triangles,
         )
         return (
             torch.from_numpy(rv0).to(device),
@@ -351,7 +351,7 @@ def triangle_enumerate(
         rv0, rv1, rv2, rmr = _enumerate_rips_triangles(
             edge_i.cpu().numpy(), edge_j.cpu().numpy(),
             adj_ptr.cpu().numpy(), adj_idx.cpu().numpy(),
-            adj_rank.cpu().numpy(), E,
+            adj_rank.cpu().numpy(), E, max_triangles,
         )
         return (
             torch.from_numpy(rv0).to(device),
@@ -438,7 +438,7 @@ def tetrahedra_enumerate(
             tri_v0.cpu().numpy(), tri_v1.cpu().numpy(),
             tri_v2.cpu().numpy(), tri_max_rank.cpu().numpy(),
             adj_ptr.cpu().numpy(), adj_idx.cpu().numpy(),
-            adj_rank.cpu().numpy(), T,
+            adj_rank.cpu().numpy(), T, max_tetrahedra,
         )
         return tuple(torch.from_numpy(x).to(device) for x in rv)
 
@@ -461,7 +461,7 @@ def tetrahedra_enumerate(
             tri_v0.cpu().numpy(), tri_v1.cpu().numpy(),
             tri_v2.cpu().numpy(), tri_max_rank.cpu().numpy(),
             adj_ptr.cpu().numpy(), adj_idx.cpu().numpy(),
-            adj_rank.cpu().numpy(), T,
+            adj_rank.cpu().numpy(), T, max_tetrahedra,
         )
         return tuple(torch.from_numpy(x).to(device) for x in rv)
 
