@@ -6,50 +6,16 @@ import pytest
 import numpy as np
 import torch
 
+from flash_ph.bench.parity import compare_diagrams
+
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"
 )
 
 
 def _compare_h1_diagrams(gpu_dgm, ref_dgm, atol=1e-4):
-    """Compare GPU H1 diagram with reference (ripser). Returns (ok, info)."""
-    # Filter to finite positive-persistence bars
-    gpu_fin = gpu_dgm[torch.isfinite(gpu_dgm[:, 1])]
-    if gpu_fin.numel() > 0:
-        gpu_pos = gpu_fin[(gpu_fin[:, 1] - gpu_fin[:, 0]) > 1e-10]
-    else:
-        gpu_pos = gpu_fin
-
-    ref_fin = ref_dgm[np.isfinite(ref_dgm[:, 1])]
-    if ref_fin.shape[0] > 0:
-        ref_pos = ref_fin[(ref_fin[:, 1] - ref_fin[:, 0]) > 1e-10]
-    else:
-        ref_pos = ref_fin
-
-    # Sort by (birth, death)
-    if gpu_pos.shape[0] > 0:
-        gpu_np = gpu_pos.cpu().numpy()
-        idx = np.lexsort((gpu_np[:, 1], gpu_np[:, 0]))
-        gpu_sorted = gpu_np[idx]
-    else:
-        gpu_sorted = gpu_pos.cpu().numpy()
-
-    if ref_pos.shape[0] > 0:
-        idx = np.lexsort((ref_pos[:, 1], ref_pos[:, 0]))
-        ref_sorted = ref_pos[idx]
-    else:
-        ref_sorted = ref_pos
-
-    if gpu_sorted.shape != ref_sorted.shape:
-        return False, f"count mismatch: {gpu_sorted.shape[0]} vs {ref_sorted.shape[0]}"
-
-    if gpu_sorted.size > 0:
-        maxerr = float(np.max(np.abs(gpu_sorted - ref_sorted)))
-    else:
-        maxerr = 0.0
-
-    ok = maxerr < atol
-    return ok, f"maxerr={maxerr:.2e}, count={gpu_sorted.shape[0]}"
+    ok, count, error = compare_diagrams(gpu_dgm, ref_dgm, atol=atol)
+    return ok, f"count={count}, maxerr={error}"
 
 
 # ---------------------------------------------------------------------------
