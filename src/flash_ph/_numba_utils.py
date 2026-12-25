@@ -14,6 +14,29 @@ MAX_POOL_ENTRIES = 100_000_000  # Cap pool at 100M entries (~1.2GB)
 
 
 @njit(cache=True)
+def _spanning_forest(edge_i, edge_j, n):
+    """Kruskal's algorithm on edges in rank order. Returns the forest ranks."""
+    parent = np.arange(n, dtype=np.int32)
+    forest = np.empty(max(n - 1, 0), dtype=np.int64)
+    size = 0
+    for e in range(edge_i.shape[0]):
+        if size == n - 1:
+            break
+        a, b = edge_i[e], edge_j[e]
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        while parent[b] != b:
+            parent[b] = parent[parent[b]]
+            b = parent[b]
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+            forest[size] = e
+            size += 1
+    return forest[:size]
+
+
+@njit(cache=True)
 def _mst_persistence_deaths(mst_edges, n):
     """Replay rank-ordered forest edges with the elder rule."""
     parent = np.arange(n, dtype=np.int32)

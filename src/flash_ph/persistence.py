@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from flash_ph.rips import RipsFiltration, _as_points, _validate_cutoff, rips_filtration
-from flash_ph.boruvka import gpu_boruvka_mst
+from flash_ph.boruvka import gpu_boruvka_mst, spanning_forest
 
 _VERTEX_PACK_BITS = 16
 _VALID_BACKENDS = ("auto", "gpu", "giotto")
@@ -300,13 +300,9 @@ def rips_persistence(
 
     # Step 1: Build Rips filtration
     filt = rips_filtration(points, max_edge_length)
-    E = filt.edge_i.shape[0]
-    edge_rank = torch.arange(E, dtype=torch.int32, device=device)
 
-    # Step 2: GPU Boruvka MST for H0
-    mst_idx, final_comp = gpu_boruvka_mst(
-        filt.edge_i, filt.edge_j, edge_rank, n,
-    )
+    # Step 2: minimum spanning forest for H0
+    mst_idx = spanning_forest(filt.edge_i, filt.edge_j, n)
 
     # Build H0 diagram
     h0_parts = []
@@ -321,7 +317,7 @@ def rips_persistence(
         h0_parts.append(finite_h0)
 
     # Infinite bars: one per surviving component
-    n_components = final_comp.unique().numel()
+    n_components = n - mst_idx.numel()
     if n_components > 0:
         inf_h0 = torch.zeros(
             n_components, 2, dtype=torch.float32, device=device,

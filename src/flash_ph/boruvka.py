@@ -13,6 +13,22 @@ import torch
 from torch import Tensor
 
 
+# Below this many edges, copying them to the host beats Boruvka's device syncs.
+_HOST_EDGES = 1 << 19
+
+
+def spanning_forest(edge_i: Tensor, edge_j: Tensor, n: int) -> Tensor:
+    """Sorted int64 ranks of the minimum spanning forest of rank-ordered edges."""
+    E = edge_i.numel()
+    if edge_i.is_cuda and E > _HOST_EDGES:
+        ranks = torch.arange(E, dtype=torch.int32, device=edge_i.device)
+        return gpu_boruvka_mst(edge_i, edge_j, ranks, n)[0]
+    from flash_ph._numba_utils import _spanning_forest
+
+    ends = torch.stack((edge_i, edge_j)).cpu().numpy()
+    return torch.from_numpy(_spanning_forest(ends[0], ends[1], n)).to(edge_i.device)
+
+
 def gpu_boruvka_mst(
     edge_i: Tensor,
     edge_j: Tensor,

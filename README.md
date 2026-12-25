@@ -204,7 +204,7 @@ In high dimensions, pairwise distances concentrate around their mean, so `auto_t
 For persistence diagrams, the execution path depends on the device and dimension.
 
 - **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
-- **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root.
+- **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root. For diagrams, graphs of up to 524,288 edges use a union-find on the CPU instead, which avoids the device synchronizations and gives the same forest.
 - **Automatic CUDA diagrams** collapse edges with a Triton kernel, then reduce H1 and H2 with giotto-ph. If more than half of the edges survive, H1 uses a native reducer on the original graph instead. H1 requests also skip long edges that can no longer change the diagram. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse. CPU diagrams use giotto-ph for both steps.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
