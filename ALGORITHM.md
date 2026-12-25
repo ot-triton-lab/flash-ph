@@ -246,6 +246,38 @@ original graph. Otherwise the surviving edges form a COO matrix for
 `gph.ripser_parallel`, without isolated vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
 occasionally lose intervals on a sparse 50,000-point input.
 
+## 3b. Čech H0 and H1
+
+`cech_persistence` uses the squared diameter of the minimum enclosing ball as
+filtration value $v$. It keeps only edges and triangles that can matter.
+
+1. **Critical edges.** If a point $m$ lies inside the ball of $pq$, triangle
+   $pqm$ enters together with $pq$, so $pq$ is replaced by the path $pm + mq$
+   of shorter edges. The remaining edges form the Gabriel graph, which contains
+   the minimum spanning forest (Bjerkevik, Giunti, Schenfisch and Scolamiero, 2026).
+2. **Obtuse triangles.** If $r$ is inside the ball of $pq$, the replacement above
+   turns the boundary of $pqr$ into those of $prm$ and $qrm$, which have smaller values.
+3. **Redundant triangles.** If $v(pqc)$, $v(prc)$ and $v(qrc)$ are all below
+   $v(pqr)$ for some point $c$, the three boundaries add up to that of $pqr$.
+   Strict inequality makes the removals well founded, in any order. Every point
+   inside the ball of an acute triangle is such a $c$.
+4. **Pairs without triangles.** A non-obtuse triangle with longest edge $pq$ has
+   its circumcentre within $|pq|/\sqrt{12}$ of the midpoint of $pq$. If one point
+   is inside all balls through $p$ and $q$ centred there, $pq$ needs no scan.
+
+Triton kernels test all pairs, all third points and all $c$ in float32, and drop
+a simplex only beyond the rounding error. Keeping a redundant simplex does not
+change the diagram. On 1,000 points near the 19-sphere, 21.1 million empty acute
+triangles shrink to about 393,000 for 324,650 classes.
+
+The boundary matrix of the remaining triangles is reduced as in Rips H1: forest
+edges are dropped, apparent pairs are found on CUDA, and the bit-tree reducer
+handles the other edges. Rips edge collapse and the early stop for H1 do not
+apply, since they need the value of a triangle to be its longest edge.
+
+The pair scan is $O(n^3)$ in the worst case but usually ends early for data of
+low intrinsic dimension. Memory is $O(n^2)$.
+
 ## 4. Complexity Analysis
 
 ### Per-Stage Costs

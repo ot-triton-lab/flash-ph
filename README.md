@@ -61,6 +61,22 @@ pairs = rips.persistence(max_dim=1)
 # [(0, (0.0, inf)), (1, (0.3, 0.7)), ...]
 ```
 
+### Čech persistence
+
+```python
+from flash_ph import cech_persistence
+
+h0, h1 = cech_persistence(pts)                    # full filtration
+h0, h1 = cech_persistence(pts, max_radius=0.5)    # strict cutoff
+```
+
+`cech_persistence` computes exact Čech H0 and H1 over Z/2 on CUDA. A simplex
+enters at the radius of its minimum enclosing ball, so the filtration has the
+homology of the union of balls. Values are radii: an edge enters at half its
+length, whereas `rips_persistence` uses the full length. The ambient dimension
+hardly matters, but time grows with the intrinsic dimension. Dense distance
+matrices limit the number of points: 10,000 points peak at about 4 GB.
+
 ### Simplex pairs
 
 ```python
