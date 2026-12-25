@@ -21,7 +21,7 @@ pip install -e ".[dev]"
 | Numba | >= 0.60 | CPU fallback for cohomology reduction (tested: 0.63.1) |
 | NumPy | >= 1.24 | Tested: 2.3.5 |
 | SciPy | | Sparse matrices |
-| giotto-ph | | CPU diagrams and automatic H2 diagram reduction |
+| giotto-ph | | Diagram reduction on CPU and in the automatic CUDA path |
 
 **Dev extras (for testing and benchmarks):**
 
@@ -205,7 +205,8 @@ For persistence diagrams, the execution path depends on the device and dimension
 
 - **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
 - **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root.
-- **Automatic CUDA diagrams** use adaptive Numba or giotto-ph for H1, and giotto-ph with edge collapse for H1 + H2. CPU diagrams use giotto-ph for the higher dimensions.
+- **Automatic CUDA diagrams** collapse edges with a Triton kernel, then reduce H1 and H2 with giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse instead. CPU diagrams use giotto-ph for both steps.
+- **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
 All Triton kernels pay a one-time JIT compilation cost on first invocation (see Warmup below).
@@ -255,8 +256,7 @@ also change.
 | n=1K d=50 | 7.5 | 17 ms | 35 ms | 158 ms | 2.0x | 9.2x |
 
 The current comparison scripts give each baseline the same point cloud.
-The giotto-ph baseline uses `n_threads=-1` and edge collapse, matching
-the reduction settings of the automatic H2 backend. Each timed result is
+The giotto-ph baseline uses `n_threads=-1` and edge collapse. Each timed result is
 checked against Ripser outside the timing window. The checks preserve
 multiplicity, compare finite endpoints and essential births with absolute
 tolerance `1e-4`, and ignore only exact diagonal bars. At a cutoff tie,
@@ -303,7 +303,7 @@ On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E gr
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Native H1 enumeration | ≤ 10,000,000 triangles | CUDA H1 diagrams in `auto` switch to giotto-ph at the count pass if this limit is exceeded. CPU simplex-pair queries have no triangle limit and are bounded by host memory. The explicit GPU link scanner has separate limits. |
+| Native H1 enumeration | ≤ 10,000,000 triangles | Applies to the native H1 reducer, which automatic CUDA diagrams use only above about 600,000 points. Larger triangle counts then fall back to giotto-ph. CPU simplex-pair queries have no triangle limit and are bounded by host memory. The explicit GPU link scanner has separate limits. |
 | GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |
@@ -321,13 +321,12 @@ flash-ph builds on and complements several lines of work in computational persis
 | **SpecSeq++** | 2025 | GPU-parallel boundary matrix reduction via spectral sequences | CUDA | Dynamic block partition of boundary matrix |
 | **Sparse Rips** (Sheehy; Cavanna et al.) | 2013/2015 | O(n)-size approximate filtration via greedy nets | No | Geometric net-based sparsification |
 | **Flood Complex** | 2025 | Delaunay of landmarks + ball flooding | PyTorch | Witness-based subcomplex |
-| **flash-ph** | 2025 | GPU sparse edge enum + apparent pairs + adaptive fallback | **Triton** | **Thresholded sparse COO/CSR** |
+| **flash-ph** | 2025 | GPU sparse edge enum + edge collapse + apparent pairs | **Triton** | **Thresholded sparse COO/CSR** |
 
 **What flash-ph contributes that no prior method does:**
 - GPU edge enumeration (Triton) that produces a pre-thresholded sparse COO — never materializes the full O(n²) distance matrix
 - GPU Boruvka MST for H0 (parallel union-find)
-- Sparse COO handoff to giotto-ph's edge collapse — starting from fewer edges than a dense point cloud
-- Adaptive time-budget fallback: monitors per-column Numba reduction cost and switches to giotto-ph when topology-dependent hard cases arise
+- Exact parallel edge collapse on the GPU (Triton), so giotto-ph only reduces the collapsed graph
 
 The CUDA boundary reducer uses simultaneous additions from the first
 column with each pivot. See [ALGORITHM.md](ALGORITHM.md) for the order
@@ -335,7 +334,7 @@ and the exact pruning criterion.
 
 ## Warmup
 
-The first call to `rips_persistence` pays Triton and Numba JIT compilation costs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
+The first call to `rips_persistence` pays Triton JIT compilation costs, plus Numba for the native H1 reducer and CPU simplex pairs (typically 5--15 seconds depending on GPU and kernel configuration). Subsequent calls reuse cached kernels. All benchmark numbers above exclude warmup.
 
 ## Run the current benchmarks
 
