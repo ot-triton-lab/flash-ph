@@ -2,7 +2,7 @@
 
 CUDA uses tiled edge enumeration and a Boruvka spanning forest. Pair
 queries and explicit GPU diagram requests use batched boundary reduction.
-Automatic diagrams retain adaptive H1 and giotto-ph H2 reduction.
+Automatic diagrams collapse edges on CUDA before giotto-ph reduction.
 """
 from __future__ import annotations
 
@@ -48,19 +48,37 @@ def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
 # giotto-ph C++ backend
 # ---------------------------------------------------------------------------
 
+# giotto-ph packs simplex indices into 55 bits. Triangles pass that near 600,000
+# points, where automatic H1 uses the native reducer.
+_GIOTTO_MAX_INDEX = 1 << 55
+
+
 def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
     """H1 (+H2) via giotto-ph C++ lockfree reduction engine.
 
-    Builds a COO sparse distance matrix from GPU-computed edges and
-    delegates to ``gph.ripser_parallel``.
+    Edges are collapsed on CUDA if possible, then passed to
+    ``gph.ripser_parallel`` as a COO sparse distance matrix.
+
+    The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
+    threads occasionally lose intervals on large sparse inputs.
     """
     from gph import ripser_parallel
     import scipy.sparse
 
     # COO upper-triangle sparse distance matrix
-    row = filt.edge_i.cpu().numpy().astype(np.int64)
-    col = filt.edge_j.cpu().numpy().astype(np.int64)
-    dist = torch.sqrt(filt.edge_dist_sq).cpu().numpy().astype(np.float32)
+    edge_i, edge_j, dist_sq = filt.edge_i, filt.edge_j, filt.edge_dist_sq
+    collapsed = False
+    if edge_i.is_cuda:
+        from flash_ph.kernels.collapse import collapse_edges
+
+        with torch.cuda.device(edge_i.device):
+            result = collapse_edges(filt)
+        if result is not None:
+            edge_i, edge_j, dist_sq = result
+            collapsed = True
+    row = edge_i.cpu().numpy().astype(np.int64)
+    col = edge_j.cpu().numpy().astype(np.int64)
+    dist = torch.sqrt(dist_sq).cpu().numpy().astype(np.float32)
 
     # Zero diagonal (vertex birth = 0)
     diag = np.arange(n, dtype=np.int64)
@@ -71,7 +89,7 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
     dm = scipy.sparse.coo_matrix((dist, (row, col)), shape=(n, n))
     result = ripser_parallel(
         dm, maxdim=max_dim, thresh=max_edge_length,
-        metric="precomputed", collapse_edges=True, n_threads=-1,
+        metric="precomputed", collapse_edges=not collapsed, n_threads=1,
     )
 
     diagrams = []
@@ -132,10 +150,11 @@ def rips_persistence(
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
         H2 uses 16-bit vertex packing internally, requiring n < 65536.
     backend : str
-        Higher-dimensional reduction on CUDA. The default ``'auto'`` uses
-        adaptive H1 reduction or giotto-ph for H1 + H2. Use ``'gpu'`` for
-        Triton link scans and sparse GPU reduction through H2, or
-        ``'giotto'`` for the C++ backend. CPU diagrams use giotto-ph.
+        Higher-dimensional reduction on CUDA. ``'auto'`` (default) and
+        ``'giotto'`` collapse edges on the GPU, then reduce with giotto-ph.
+        Above about 600,000 points, ``'auto'`` H1 uses the native reducer.
+        Use ``'gpu'`` for Triton link scans and sparse GPU reduction
+        through H2. CPU diagrams use giotto-ph throughout.
 
     Returns
     -------
@@ -219,13 +238,13 @@ def rips_persistence(
 
         with torch.cuda.device(device):
             diagrams = higher(filt, max_dim, mst_idx, intervals=True)
-    elif device.type == "cuda" and max_dim == 1:
+    elif device.type == "cuda" and max_dim == 1 and backend == "auto" and (
+        n * (n - 1) * (n - 2) // 6 >= _GIOTTO_MAX_INDEX
+    ):
         from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
 
         with torch.cuda.device(device):
-            diagrams = [rips_h1_gpu_native(
-                filt, n, mst_idx, max_edge_length, device, backend=backend,
-            )]
+            diagrams = [rips_h1_gpu_native(filt, n, mst_idx, max_edge_length, device)]
     else:
         diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
     return [h0] + [_sort_diagram(diag) for diag in diagrams]

@@ -53,7 +53,7 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-The automatic CUDA diagram pipeline uses GPU edge enumeration and forest construction. For H1 alone, the triangle count pass checks the materialization budget before allocating output. If it would exceed 10,000,000 triangles, `auto` reuses the existing graph for giotto-ph. This also applies when high degrees route the count through Numba. Higher-dimensional reduction can run on the CPU. Explicit GPU queries use the sparse column operations described in Section 8.
+The automatic CUDA diagram pipeline runs edge enumeration, forest construction and edge collapse on the GPU, then reduces the collapsed graph with giotto-ph on the CPU. Explicit GPU queries use the original graph and the sparse column operations described in Section 8.
 
 ```
                     ┌─────────────────────────────────┐
@@ -71,27 +71,15 @@ The automatic CUDA diagram pipeline uses GPU edge enumeration and forest constru
                     │   parallel union-find            │  → H0 diagram
                     └──────────────┬──────────────────┘
                                    │
-                  ┌────────────────┼───────────────────┐
-                  │ max_dim=1      │                    │ max_dim=2
-                  ▼                │                    ▼
-    ┌─────────────────────┐       │      ┌─────────────────────────┐
-    │ Triton Triangle     │       │      │ GPU → COO sparse matrix │
-    │ Enumeration         │       │      │ → giotto-ph C++ reduce  │
-    │ (CSR merge-intersect)│      │      │ (collapse_edges=True)   │
-    └─────────┬───────────┘       │      └────────────┬────────────┘
-              │                   │                    │
-    ┌─────────▼───────────┐       │                    │
-    │ Triton Apparent     │       │                    │
-    │ Pairs (~98%)        │       │                    │
-    └─────────┬───────────┘       │                    │
-              │                   │                    │
-    ┌─────────▼───────────┐       │                    │
-    │ Numba Residual      │       │                    │
-    │ Reduction (~2%)     │       │                    │
-    └─────────┬───────────┘       │                    │
-              │                   │                    │
-              ▼                   │                    ▼
-         H1 diagram               │              H1, H2 diagrams
+                    ┌──────────────▼──────────────────┐
+         Stage 4    │   Triton Edge Collapse           │  blocks of descending
+                    │   exact, parallel within a block │  edge rank
+                    └──────────────┬──────────────────┘
+                                   │
+                    ┌──────────────▼──────────────────┐
+                    │   COO matrix → giotto-ph (CPU)   │  one thread
+                    │   collapse_edges=False           │  → H1, H2 diagrams
+                    └─────────────────────────────────┘
 ```
 
 ### Stage 1: GPU Edge Enumeration
@@ -177,6 +165,8 @@ first match or exhaustion, with no fixed degree cap.
 
 ### Stage 3c: Adaptive Numba Residual Reduction
 
+This reducer remains available as the internal function `rips_h1_gpu_native`. Automatic H1 diagrams call it only above about 600,000 points, where triangle indices exceed giotto-ph's 55 bits. Other public diagram calls use Stage 4.
+
 The ~2% of edges that are not apparent pairs require actual cohomology column reduction. This is done on CPU with Numba, with an adaptive time-budget fallback to giotto-ph:
 
 ```
@@ -202,17 +192,31 @@ The Numba reducer combines sorted supports by symmetric difference. Its output a
 
 This catches catastrophically expensive columns that no external post-call check can detect.
 
-### Stage 4: giotto-ph C++ Reduction (H2, and H1 Fallback)
+### Stage 4: Edge Collapse and giotto-ph Reduction (Automatic Diagrams)
 
-giotto-ph's C++ engine is used in two cases:
-- **H2 (max_dim=2)** with the automatic or giotto-ph diagram backend
-- **H1 fallback**: when the adaptive backend (`backend='auto'`) determines that Numba residual reduction is slower than giotto-ph, or when `backend='giotto'` is explicitly requested
+At time $t$, edge $uv$ is dominated if one common neighbour is adjacent to
+every other common neighbour. While the edge stays dominated its insertion
+can be postponed without changing persistence. An edge that stays dominated
+from its insertion onward can be deleted.
 
-The pipeline:
-1. GPU-computed sparse edges → COO matrix on CPU
-2. `gph.ripser_parallel(sparse_dm, collapse_edges=True)` — C++ lockfree parallel reduction
+giotto-ph applies this rule serially. The Triton kernel instead takes
+blocks of descending edge rank, with at least 1,024 edges and about 64
+blocks per graph:
 
-The key: GPU edge enumeration produces a **pre-thresholded sparse COO matrix** that giotto-ph's edge collapse can reduce very efficiently. Starting from sparse edges (vs a dense point cloud) means fewer simplices to collapse.
+1. One program per edge finds how far that edge can be postponed, using binary searches in the sorted CSR rows. No $n \times n$ table is needed.
+2. No edge of the current block may support the domination of another. Its earliest possible time still counts as a neighbour arrival.
+3. Each decision therefore stays valid after any subset of the others, so applying the block at once equals applying its edges one after another.
+4. Each edge tries at most eight supporting neighbours. Stopping early only leaves collapses unused.
+5. Consecutive ranks can hold a whole clique, for example with tied distances, and then no edge finds support outside its block. If more than half of the edges survive, a second pass forms blocks by lower endpoint instead.
+
+The diagrams are exact, but the collapsed graph can keep more edges than
+the serial result. Graphs with at most 1,024 edges form a single block and
+are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
+and use giotto-ph's own collapse.
+
+The surviving edges form a COO matrix for `gph.ripser_parallel`, which runs
+on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
+occasionally lose intervals on a sparse 50,000-point input.
 
 ## 4. Complexity Analysis
 
@@ -224,7 +228,8 @@ The key: GPU edge enumeration produces a **pre-thresholded sparse COO matrix** t
 | H0 forest | $O(E \log E)$ serial | $O(\log n)$ edge-selection rounds plus contraction passes | Parallel component minima |
 | Triangle enumeration | implicit | $O(E \cdot \bar{d})$ parallel | GPU parallel |
 | Apparent pairs | $O(E)$ serial | $O(E)$ GPU scatter/search | GPU-parallel |
-| Residual reduction | $O(E_{res} \cdot \bar{c})$ | same (CPU), adaptive fallback | Only ~2% of $E$ |
+| Edge collapse | — | one Triton program per edge, about 64 blocks | GPU parallel |
+| Reduction | $O(E_{res} \cdot \bar{c})$ | giotto-ph on the collapsed graph (CPU) | Fewer columns |
 
 Where:
 - $B$ = block size for edge enumeration (32)
@@ -239,9 +244,9 @@ Where:
 - The GPU evaluates many distance tiles concurrently and emits only qualifying edges.
 - Apparent pair detection is embarrassingly parallel
 - Boruvka MST has $O(E)$ parallelism per round
-- Sparse COO handoff means giotto-ph starts from fewer simplices
+- Parallel edge collapse leaves giotto-ph a much smaller graph when many edges are dominated
 
-**Loses** (dense regime, density > 40%):
+**Loses** (dense regime, density > 40%, or high-dimensional random data where few edges collapse):
 - Column reduction becomes the bottleneck: $O(E_{res} \cdot \bar{c})$
 - $\bar{c}$ grows with density (longer XOR chains)
 - The CPU reduction is the same in flash-ph and ripser
@@ -302,7 +307,7 @@ capacity raises `MemoryError`.
 
 ### CUDA reduction tradeoffs
 
-Automatic diagrams keep the adaptive CPU backends described above.
+Automatic diagrams collapse edges on CUDA and reduce on the CPU.
 Explicit GPU diagrams and simplex queries use parallel sparse column
 operations. Their cost depends on the number of unresolved pivots, the
 length of dependent chains, and the size of intermediate supports.
@@ -365,7 +370,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to Triton, CPU `auto` diagrams and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit and is bounded by host memory. The CUDA link scanner and giotto-ph follow separate paths.
+2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit and is bounded by host memory. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)
@@ -579,7 +584,7 @@ The first GPU-accelerated Rips PH software. Parallelizes apparent pair detection
 
 ### 8.3 giotto-ph (Burella Schiavo et al., 2021)
 
-Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establishes the CPU state-of-the-art, surpassing Ripser++ with 5-10 CPU cores. flash-ph uses giotto-ph as its C++ backend for H1 fallback and H2 computation.
+Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establishes the CPU state-of-the-art, surpassing Ripser++ with 5-10 CPU cores. flash-ph uses giotto-ph as its C++ reduction backend for automatic diagrams.
 
 - Burella Perez, J., Hauke, S., Lupo, U., Caorsi, M., and Dassatti, A. "giotto-ph: A Python Library for High-Performance Computation of Persistent Homology of Vietoris-Rips Filtrations." *arXiv:2107.05412*, 2021.
 
@@ -587,7 +592,7 @@ Lockfree multicore C++ implementation of ripser + GUDHI edge collapse. Establish
 
 Shows that "dominated" edges in a flag complex can be removed using only the 1-skeleton, preserving persistent homology. Reduces edge count by 66-86% as a preprocessing step. Implemented in GUDHI and giotto-ph.
 
-flash-ph exploits this via giotto-ph's `collapse_edges=True`: the GPU-computed sparse COO is the input, so edge collapse starts from fewer edges than a dense point cloud.
+flash-ph runs its own exact parallel version on CUDA (Stage 4). CPU diagrams use giotto-ph's `collapse_edges=True`.
 
 - Boissonnat, J.-D. and Pritam, S. "Edge Collapse and Persistence of Flag Complexes." *SoCG*, 2020.
 
@@ -629,6 +634,6 @@ TopologyLayer and torchph support backpropagation through persistence diagrams. 
 | H0 (MST) | CPU serial | CPU serial | CPU serial | — | — | **GPU Boruvka** |
 | Apparent pairs | CPU serial | **GPU CUDA** | CPU parallel | — | — | **GPU PyTorch** |
 | Boundary reduction | CPU serial | CPU serial | CPU lockfree | **GPU parallel** | CPU serial | CUDA sparse or CPU (Numba/giotto) |
-| Edge collapse | No | No | **Yes (C++)** | No | N/A | Yes (via giotto) |
+| Edge collapse | No | No | **Yes (C++)** | No | N/A | **Yes (GPU Triton)** |
 | Exact? | Yes | Yes | Yes | Yes | No (approx) | **Yes** |
 | Sparse input? | COO | COO | Dense/COO | Dense | Geometric net | **Thresholded COO/CSR** |
