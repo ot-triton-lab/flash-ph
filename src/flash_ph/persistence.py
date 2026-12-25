@@ -53,7 +53,7 @@ def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
 _GIOTTO_MAX_INDEX = 1 << 55
 
 
-def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
+def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
     """H1 (+H2) via giotto-ph C++ lockfree reduction engine.
 
     Edges are collapsed on CUDA if possible, then passed to
@@ -61,21 +61,44 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
 
     The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
     threads occasionally lose intervals on large sparse inputs.
-    """
-    from gph import ripser_parallel
-    import scipy.sparse
 
-    # COO upper-triangle sparse distance matrix
+    With ``mst_idx`` given and ``max_dim=1``, a graph that hardly collapses on
+    CUDA goes to the native H1 reducer first.
+    """
     edge_i, edge_j, dist_sq = filt.edge_i, filt.edge_j, filt.edge_dist_sq
     collapsed = False
     if edge_i.is_cuda:
-        from flash_ph.kernels.collapse import collapse_edges
+        from flash_ph.kernels.collapse import POOR_COLLAPSE, collapse_edges
 
         with torch.cuda.device(edge_i.device):
             result = collapse_edges(filt)
         if result is not None:
             edge_i, edge_j, dist_sq = result
             collapsed = True
+            poor = edge_i.numel() > POOR_COLLAPSE * filt.edge_i.numel()
+            if mst_idx is not None and max_dim == 1 and poor:
+                from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
+
+                with torch.cuda.device(edge_i.device):
+                    return [rips_h1_gpu_native(
+                        filt, n, mst_idx, max_edge_length, device,
+                        fallback=lambda: _giotto_diagrams(
+                            *result, n, 1, max_edge_length, device, collapse=False,
+                        )[0],
+                    )]
+    return _giotto_diagrams(
+        edge_i, edge_j, dist_sq, n, max_dim, max_edge_length, device,
+        collapse=not collapsed,
+    )
+
+
+def _giotto_diagrams(
+    edge_i, edge_j, dist_sq, n, max_dim, max_edge_length, device, *, collapse,
+):
+    from gph import ripser_parallel
+    import scipy.sparse
+
+    # COO upper-triangle sparse distance matrix
     row = edge_i.cpu().numpy().astype(np.int64)
     col = edge_j.cpu().numpy().astype(np.int64)
     dist = torch.sqrt(dist_sq).cpu().numpy().astype(np.float32)
@@ -89,7 +112,7 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
     dm = scipy.sparse.coo_matrix((dist, (row, col)), shape=(n, n))
     result = ripser_parallel(
         dm, maxdim=max_dim, thresh=max_edge_length,
-        metric="precomputed", collapse_edges=not collapsed, n_threads=1,
+        metric="precomputed", collapse_edges=collapse, n_threads=1,
     )
 
     diagrams = []
@@ -152,7 +175,8 @@ def rips_persistence(
     backend : str
         Higher-dimensional reduction on CUDA. ``'auto'`` (default) and
         ``'giotto'`` collapse edges on the GPU, then reduce with giotto-ph.
-        Above about 600,000 points, ``'auto'`` H1 uses the native reducer.
+        If few edges collapse, or above about 600,000 points, ``'auto'`` H1
+        uses the native reducer instead.
         Use ``'gpu'`` for Triton link scans and sparse GPU reduction
         through H2. CPU diagrams use giotto-ph throughout.
 
@@ -246,7 +270,10 @@ def rips_persistence(
         with torch.cuda.device(device):
             diagrams = [rips_h1_gpu_native(filt, n, mst_idx, max_edge_length, device)]
     else:
-        diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
+        diagrams = _rips_h1h2_giotto(
+            filt, n, max_dim, max_edge_length, device,
+            mst_idx if backend == "auto" else None,
+        )
     return [h0] + [_sort_diagram(diag) for diag in diagrams]
 
 

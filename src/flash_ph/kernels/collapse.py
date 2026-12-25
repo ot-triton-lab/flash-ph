@@ -25,7 +25,8 @@ _BLOCKED = 1 << 30
 _NEVER = _BLOCKED - 1
 _ABSENT = 2 ** 31 - 1
 _MAX_WIDTH = 2048
-_RETRY = 0.5
+# A larger surviving fraction counts as a poor collapse.
+POOR_COLLAPSE = 0.5
 
 
 @triton.jit
@@ -148,7 +149,7 @@ def collapse_edges(
         launch(ranks[max(0, end - block):end])
     kept = torch.where(time < _NEVER)[0]
     groups = triton.cdiv(E, block)
-    if groups > 1 and kept.numel() > _RETRY * E:
+    if groups > 1 and kept.numel() > POOR_COLLAPSE * E:
         group = filt.edge_i[kept] % groups
         sizes = group.bincount(minlength=groups).tolist()
         for edges in kept[group.argsort()].int().split(sizes):
