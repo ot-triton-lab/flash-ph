@@ -44,11 +44,10 @@ def _ranked_triangles(filt: RipsFiltration, **limits):
         filt.vert_adj_rank, filt.edge_i.numel(), **limits,
     )
     vertices = (v0, v1, v2)
-    a, b, c = (v.long() for v in vertices)
-    colex = c * (c - 1) * (c - 2) // 6 + b * (b - 1) // 2 + a
-    order = colex.argsort(stable=True)
-    order = order[max_ranks[order].argsort(stable=True)]
-    return vertices, max_ranks, order
+    # Triangles with the same last edge are in colex order when sorted by their
+    # third vertex. The colex index itself overflows int64 at 2,097,154 vertices.
+    third = v0.long() + v1 + v2 - filt.edge_i[max_ranks] - filt.edge_j[max_ranks]
+    return vertices, max_ranks, (max_ranks.long() << 32 | third).argsort()
 
 
 def _h1_apparent_pairs(filt: RipsFiltration) -> SimplexPairs:

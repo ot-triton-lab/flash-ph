@@ -136,8 +136,9 @@ class Links:
             )
         return out
 
-    def first(self):
-        return self._run(0)
+    def first(self, begin=0, end=None):
+        """First witness per row, or -1. Only rows ``begin`` to ``end`` are written."""
+        return self._run(0, begin=begin, end=end)
 
     def offsets(self, first=None, *, base=0):
         rows = self.rows if first is None else len(first)

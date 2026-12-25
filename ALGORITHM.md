@@ -167,11 +167,13 @@ first match or exhaustion, with no fixed degree cap.
 
 `rips_h1_gpu_native` reduces the edges that are not apparent pairs. Automatic
 H1 diagrams use it when more than half of the edges survive the collapse in
-Stage 4, as in high-dimensional random data, and above about 600,000 points,
-where triangle indices exceed giotto-ph's 55 bits.
+Stage 4, as in high-dimensional random data. They also use it when more than
+3,810,779 vertices have an edge, because giotto-ph's int64 triangle indices
+overflow there. In that case the explicit GPU reducer replaces giotto-ph as
+the fallback.
 
 ```
-For each non-apparent edge e (in reverse filtration order):
+For each edge e outside the forest that is not apparent (in reverse filtration order):
     column = coboundary of e
     While column has a pivot that collides with an existing column:
         XOR with the existing column (Z/2Z coefficients)
@@ -189,12 +191,29 @@ the reduction. Apparent columns are read directly from the cofacet table, so
 only reduced columns are stored.
 
 The cost depends on the topology and no static metric predicts it. `auto`
-therefore stops after 200 added entries per edge of the graph and reduces the
-collapsed graph with giotto-ph. It does the same above 10,000,000 triangles.
+therefore stops once it has added more than 200 entries per edge of the graph,
+checked after each added column, and reduces the collapsed graph with giotto-ph. It does the same above 10,000,000 triangles.
 The limit counts work, not time, so the choice is reproducible.
 
 CPU simplex-pair queries keep the merge-based Numba reducer, which combines
-sorted supports by symmetric difference and has no work limit.
+sorted supports by symmetric difference. It has no work limit, but raises
+`MemoryError` if stored columns exceed 100 million entries.
+
+### Stage 3d: Stopping H1 Early (Automatic Diagrams)
+
+An edge that closes a triangle when it enters starts no H1 interval. Let $L$ be
+the last edge that closes none. After $L$, H1 classes can only die. If a prefix
+of the filtration contains $L$, includes every edge tied with its last one and
+has no essential H1 class, its H1 diagram is therefore the full one.
+
+`auto` finds $L$ by scanning witnesses from the longest edge back, which ends
+within 1,024 edges on most sparse graphs. It then tries prefixes of $2(L+1)$,
+$4(L+1)$ and 60% of the edges, and falls back to all edges. The later sizes are
+used only if the previous one is at most 30%. Nothing is tried if $2(L+1)$ exceeds 60%.
+
+A complete graph on 1,000 random points on the sphere needs about 3% of its
+edges. If a loop survives to the cutoff, every attempt is wasted work. The rule
+holds for H1 only, so H1 + H2 requests always use all edges.
 
 ### Stage 4: Edge Collapse and giotto-ph Reduction (Automatic Diagrams)
 
@@ -204,8 +223,8 @@ can be postponed without changing persistence. An edge that stays dominated
 from its insertion onward can be deleted.
 
 giotto-ph applies this rule serially. The Triton kernel instead takes
-blocks of descending edge rank, with at least 1,024 edges and about 64
-blocks per graph:
+blocks of descending edge rank. The first pass uses about 64 blocks per
+graph, of at least 1,024 edges except for the last:
 
 1. One program per edge finds how far that edge can be postponed, using binary searches in the sorted CSR rows. No $n \times n$ table is needed.
 2. No edge of the current block may support the domination of another. Its earliest possible time still counts as a neighbour arrival.
@@ -219,8 +238,8 @@ are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
 and use giotto-ph's own collapse.
 
 For H1, if more than half of the edges survive, `auto` uses Stage 3c on the
-original graph. Otherwise the surviving edges form a COO matrix for `gph.ripser_parallel`, which runs
-on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
+original graph. Otherwise the surviving edges form a COO matrix for
+`gph.ripser_parallel`, without isolated vertices. It runs on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
 occasionally lose intervals on a sparse 50,000-point input.
 
 ## 4. Complexity Analysis
@@ -376,7 +395,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit and is bounded by host memory. The CUDA link scanner and giotto-ph follow separate paths.
+2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to the internal reducer on CUDA, its `auto` mode on CPU and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit, but raises `MemoryError` if stored columns exceed 100 million entries. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)

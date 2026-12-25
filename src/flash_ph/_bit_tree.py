@@ -53,7 +53,8 @@ def reduce_columns(columns, offsets, rows, owner, max_work, max_pool):
 
     Returns the pivot row per reduced column (-1 if it vanished) and a status:
     0 when complete, 1 after ``max_work`` added entries, 2 if the reduced
-    columns need more than ``max_pool`` stored entries.
+    columns need more than ``max_pool`` stored entries. After status 1 or 2 the
+    remaining columns are unreduced and also read -1.
     """
     sizes = []
     size = len(owner)
@@ -93,9 +94,6 @@ def reduce_columns(columns, offsets, rows, owner, max_work, max_pool):
             work += end - begin
             if work > max_work:
                 return pivots, 1
-        if pivot >= 0:
-            owner[pivot] = -2 - c
-            pivots[c] = pivot
         row = pivot
         while row >= 0:
             if top == len(pool):
@@ -109,4 +107,7 @@ def reduce_columns(columns, offsets, rows, owner, max_work, max_pool):
             _flip(tree, base, levels, row)
             row = _first(tree, base, levels)
         ptr[c + 1] = top
+        if pivot >= 0:
+            owner[pivot] = -2 - c
+            pivots[c] = pivot
     return pivots, 0
