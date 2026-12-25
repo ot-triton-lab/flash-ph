@@ -12,6 +12,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from flash_ph._limits import MAX_TRIANGLES, TriangleLimitExceeded
+
 try:
     import triton
     import triton.language as tl
@@ -292,7 +294,7 @@ def triangle_enumerate(
     adj_idx: Tensor,
     adj_rank: Tensor,
     E: int,
-    max_triangles: int = 10_000_000,
+    max_triangles: int = MAX_TRIANGLES,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Enumerate all triangles in the Rips complex.
 
@@ -375,7 +377,7 @@ def triangle_enumerate(
         return empty, empty.clone(), empty.clone(), empty.clone()
 
     if total_T > max_triangles:
-        raise ValueError(
+        raise TriangleLimitExceeded(
             f"Triangle count {total_T} exceeds max_triangles={max_triangles}. "
             f"Reduce max_edge_length or increase max_triangles."
         )

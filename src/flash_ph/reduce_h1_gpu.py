@@ -33,6 +33,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from flash_ph._limits import TriangleLimitExceeded
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
 from flash_ph.persistence import SimplexPairs, _VALID_BACKENDS, _edge_vertices
 from flash_ph.rips import RipsFiltration
@@ -501,7 +502,7 @@ def rips_h1_gpu_native(
     max_edge_length : float — threshold for giotto-ph fallback
     device : torch.device
     backend : str
-        ``'auto'`` (default) — timed trial selects GPU-native or giotto-ph.
+        ``'auto'`` (default) — check the triangle budget, then time residual work.
         ``'gpu'`` — always use GPU-native (Numba residual).
         ``'giotto'`` — always use giotto-ph C++ reduction.
     return_all_pairs : bool
@@ -528,6 +529,16 @@ def rips_h1_gpu_native(
     edge_i = filt.edge_i
     edge_j = filt.edge_j
 
+    # Reuse the count pass on CUDA and in the high-degree Numba path.
+    # A collapsed graph cannot supply identities on the original complex.
+    try:
+        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(filt)
+    except TriangleLimitExceeded:
+        if backend != 'auto':
+            raise
+        return _fallback_giotto_h1(filt, n, max_edge_length, device)
+    T = tri_max_rank.numel()
+
     # Edge filtration values
     edge_filt = torch.sqrt(filt.edge_dist_sq)
 
@@ -535,10 +546,6 @@ def rips_h1_gpu_native(
     mst_mask = torch.zeros(E, dtype=torch.bool, device=device)
     if mst_idx.numel() > 0:
         mst_mask[mst_idx] = True
-
-    # --- Steps 1–3: Enumerate and rank triangles, then look up facets ---
-    triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(filt)
-    T = tri_max_rank.numel()
 
     if T == 0:
         # No triangles → all non-MST edges are essential H1

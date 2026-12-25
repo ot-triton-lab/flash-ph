@@ -7,6 +7,8 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
+from flash_ph._limits import MAX_TRIANGLES, TriangleLimitExceeded
+
 MAX_COL = 1048576  # Maximum column length for working buffers (1M)
 MAX_POOL_ENTRIES = 100_000_000  # Cap pool at 100M entries (~1.2GB)
 
@@ -133,7 +135,7 @@ def _prepopulate_apparent_pool(
 
 @njit(cache=True)
 def _enumerate_rips_triangles(
-    edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E, max_triangles=10_000_000,
+    edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E, max_triangles=MAX_TRIANGLES,
 ):
     """Enumerate all triangles in the Rips complex from CSR adjacency.
 
@@ -160,7 +162,7 @@ def _enumerate_rips_triangles(
                 if nu > v:
                     count += 1
                     if count > max_triangles:
-                        raise ValueError(
+                        raise TriangleLimitExceeded(
                             "Triangle count exceeds max_triangles. Reduce max_edge_length "
                             "or increase max_triangles."
                         )

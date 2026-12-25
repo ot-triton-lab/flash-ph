@@ -57,3 +57,39 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
     for result in output[:4]:
         if result.base is not None:
             assert result.base.size <= len(order)
+
+
+def test_only_auto_falls_back_at_triangle_limit(complete_graph, monkeypatch):
+    from functools import partial
+
+    from flash_ph import reduce_h1_gpu as native
+    from flash_ph._limits import TriangleLimitExceeded
+    from flash_ph.boruvka import gpu_boruvka_mst
+
+    device = complete_graph[0][0].device
+    # A 5-clique exceeds the test budget. A separate square has essential H1.
+    x = torch.tensor([[0., 0.]] * 5 + [[4., 0.], [5., 0.], [4., 1.], [5., 1.]],
+                     device=device)
+    f = rips_filtration(x, 1.2)
+    mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j,
+                             torch.arange(len(f.edge_i), device=device, dtype=torch.int32), f.n)
+    args = (f, f.n, mst, 1.2, device)
+    monkeypatch.setattr(native, "triangle_enumerate",
+                        partial(triangle_kernel.triangle_enumerate, max_triangles=9))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("over-budget input reached the triangle table")
+
+    monkeypatch.setattr(native, "_lookup_face_ranks_gpu", unexpected)
+    actual = native.rips_h1_gpu_native(*args, backend="auto")
+    assert actual.device == device
+    assert actual.tolist() == [[1., float("inf")]]
+    with pytest.raises(TriangleLimitExceeded):
+        native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
+
+    def broken(*args):
+        raise ValueError("unrelated failure")
+
+    monkeypatch.setattr(native, "triangle_enumerate", broken)
+    with pytest.raises(ValueError, match="unrelated failure"):
+        native.rips_h1_gpu_native(*args, backend="auto")
