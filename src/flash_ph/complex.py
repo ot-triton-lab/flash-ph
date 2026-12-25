@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import numpy as np
-import torch
 
 from flash_ph.persistence import (
-    SimplexPairs, rips_apparent_pairs, rips_persistence, rips_persistence_pairs,
+    SimplexPairs, _prepare_rips_points, rips_apparent_pairs, rips_persistence,
+    rips_persistence_pairs,
 )
 from flash_ph.decomposition import RipsDecomposition, rips_decomposition
 
@@ -29,18 +29,9 @@ class RipsComplex:
     """
 
     def __init__(self, points, max_edge_length: float):
-        if max_edge_length < 0:
-            raise ValueError(
-                f"max_edge_length must be non-negative, got {max_edge_length}"
-            )
-        if isinstance(points, np.ndarray):
-            points = torch.from_numpy(points).float()
-            if torch.cuda.is_available():
-                points = points.cuda()
-        self._points = points
+        self._points = _prepare_rips_points(points, max_edge_length, max_dim=0)
         self._max_edge_length = max_edge_length
         self._diagrams = None
-        self._max_dim = None
 
     def compute_persistence(self, max_dim: int = 1, homology_coeff_field: int = 2,
                              backend: str = 'auto'):
@@ -61,7 +52,6 @@ class RipsComplex:
         """
         if homology_coeff_field != 2:
             raise ValueError("Only Z/2Z coefficients are supported (homology_coeff_field=2)")
-        self._max_dim = max_dim
         self._diagrams = rips_persistence(
             self._points, self._max_edge_length, max_dim=max_dim,
             backend=backend,
@@ -112,7 +102,7 @@ class RipsComplex:
             (K, 2) float64 array of ``(birth, death)`` pairs.
         """
         self._check_computed()
-        if dim < 0 or dim > self._max_dim:
+        if dim < 0 or dim >= len(self._diagrams):
             return np.empty((0, 2), dtype=np.float64)
         dgm = self._diagrams[dim]
         if dgm.numel() == 0:
