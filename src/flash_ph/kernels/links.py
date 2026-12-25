@@ -11,13 +11,15 @@ from flash_ph.rips import RipsFiltration
 @triton.jit
 def _link_scan(
     U, V, PTR, NBR, RANK, TRI_PTR, TRI, FIRST, OFFSETS, OUT,
-    BEGIN, END, OUT_BEGIN, SIZE,
+    BEGIN, END, OUT_BEGIN, SIZE, BASE,
     TETS: tl.constexpr, MODE: tl.constexpr, PRUNE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # One lane per latest facet. Sorted intersections need no degree cap.
     local = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    row = BEGIN + local
+    # A residual slice has local workspace and global triangle ranks.
+    index = BEGIN + local
+    row = BASE + index
     valid = local < END - BEGIN
     if TETS:
         key = tl.load(TRI + row, valid, 0)
@@ -35,12 +37,12 @@ def _link_scan(
     j = tl.load(PTR + v, valid, 0)
     j_end = tl.load(PTR + v + 1, valid, 0)
     if PRUNE:
-        a = tl.load(FIRST + row, valid, -1)
+        a = tl.load(FIRST + index, valid, -1)
         valid = valid & (a >= 0)
         k = tl.load(PTR + a, valid, 0)
         k_end = tl.load(PTR + a + 1, valid, 0)
     if MODE == 2:
-        pos = tl.load(OFFSETS + row, valid, 0) - OUT_BEGIN
+        pos = tl.load(OFFSETS + index, valid, 0) - OUT_BEGIN
     if MODE == 0:
         value = tl.full((BLOCK,), -1, tl.int32)
     else:
@@ -83,7 +85,7 @@ def _link_scan(
         live = valid & (i < i_end) & (j < j_end)
 
     if MODE != 2:
-        tl.store(OUT + row, value, local < END - BEGIN)
+        tl.store(OUT + index, value, local < END - BEGIN)
 
 
 class Links:
@@ -98,7 +100,7 @@ class Links:
         self.triangles = triangles if self.tets else self.empty
 
     def _run(self, mode, first=None, offsets=None, begin=0, end=None,
-             out_begin=0, size=None):
+             out_begin=0, size=None, base=0):
         f = self.filt
         end = self.rows if end is None else end
         out = self.empty.new_empty(size) if mode == 2 else f.edge_i.new_empty(end)
@@ -109,7 +111,7 @@ class Links:
                 f.vert_adj_rank, self.tri_ptr, self.triangles,
                 f.edge_i if first is None else first,
                 self.empty if offsets is None else offsets, out,
-                begin, end, out_begin, out.numel(),
+                begin, end, out_begin, out.numel(), base,
                 TETS=self.tets, MODE=mode, PRUNE=first is not None,
                 BLOCK=block, num_warps=2,
             )
@@ -118,9 +120,10 @@ class Links:
     def first(self):
         return self._run(0)
 
-    def offsets(self, first=None):
-        counts = self._run(1, first)
-        ptr = self.empty.new_zeros(self.rows + 1)
+    def offsets(self, first=None, *, base=0):
+        rows = self.rows if first is None else len(first)
+        counts = self._run(1, first, end=rows, base=base)
+        ptr = self.empty.new_zeros(rows + 1)
         torch.cumsum(counts, 0, dtype=torch.long, out=ptr[1:])
         return ptr
 
@@ -134,12 +137,12 @@ class Links:
             )
         return ptr, self._run(2, offsets=ptr, size=size)
 
-    def residuals(self, first, batch_size):
+    def residuals(self, first, batch_size, *, base=0):
         """Clip writes even if a single row crosses a batch boundary."""
-        ptr = self.offsets(first)
+        ptr = self.offsets(first, base=base)
         total = int(ptr[-1])
         for start in range(0, total, batch_size):
             stop = min(total, start + batch_size)
             begin = int(torch.searchsorted(ptr, start, right=True)) - 1
             end = int(torch.searchsorted(ptr, stop))
-            yield self._run(2, first, ptr, begin, end, start, stop - start)
+            yield self._run(2, first, ptr, begin, end, start, stop - start, base=base)

@@ -36,7 +36,23 @@ class RipsDecomposition(NamedTuple):
     V: csc_matrix
 
 
-def _cliques(filt: RipsFiltration, max_dim: int, *, first_tet_only=False):
+def _component_minima(remaining, adj):
+    """Consume a fresh candidate set, yielding its component minima in order."""
+    for x in sorted(remaining):
+        if x not in remaining:
+            continue
+        yield x
+        remaining.remove(x)
+        frontier = [x]
+        while remaining and frontier:
+            reached = remaining & adj[frontier.pop()]
+            remaining.difference_update(reached)
+            frontier.extend(reached)
+        if not remaining:
+            break
+
+
+def _cliques(filt: RipsFiltration, max_dim: int, *, first_tet_only=False, prune=False):
     """Yield (last edge rank, simplex) through dimension max_dim + 1.
 
     For a fixed last edge uv, its earlier common neighbours w generate
@@ -57,8 +73,14 @@ def _cliques(filt: RipsFiltration, max_dim: int, *, first_tet_only=False):
             if max_dim == 2:
                 others = seen & adj[w]
                 if first_tet_only and others:
-                    others = (min(others),)
-                for x in sorted(others):
+                    extensions = (min(others),)
+                elif prune and len(others) > 1:
+                    # The first member is the apparent pivot. Further members
+                    # in its component reduce to zero, including at tied radii.
+                    extensions = _component_minima(others, adj)
+                else:
+                    extensions = sorted(others)
+                for x in extensions:
                     yield rank, tuple(sorted((*triangle, x)))
                 seen.add(w)
         adj[u].add(v)
@@ -196,7 +218,7 @@ def _h2_pairs(filt: RipsFiltration, h1: SimplexPairs | None = None) -> SimplexPa
         ranks = {}
         owner, partners = {}, {}
         reduced = _Columns()
-        for _, s in _cliques(filt, 2):
+        for _, s in _cliques(filt, 2, prune=True):
             if len(s) == 3:
                 ranks[s] = len(ranks)
             elif len(s) == 4:

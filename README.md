@@ -91,7 +91,7 @@ is the cofacet's latest facet. Equal endpoints alone do not imply this.
 
 Both queries accept `max_dim` in `{0, 1, 2}` and work on demand through
 `RipsComplex.persistence_pairs()` and `RipsComplex.apparent_pairs()`.
-The CPU path streams tetrahedra for H2.
+Full CPU H2 pair queries stream one tetrahedron per component of each triangle's ordered link.
 
 ### CUDA simplex queries and intervals
 
@@ -115,6 +115,14 @@ use those pivots implicitly, skip provably dependent columns, and reduce
 the remaining candidates in batches of at most 65,536 columns. The
 filtration, sparse supports and pair tensors stay on the GPU. Dynamic
 output sizes and loop decisions require some host synchronization.
+
+CUDA H2 pair queries and explicit CUDA H2 diagrams keep the first extension
+in each connected component of a triangle's ordered link. The first
+component supplies the implicit apparent pivot. Only the other components
+send candidates to sparse reduction. CUDA uses tiled adjacency bitmaps for
+edge links of up to 1,024 vertices. Larger links use the original sorted
+intersection with first-witness pruning. Both paths preserve the original
+simplex identities, including ties. Matrix export keeps every column.
 
 For intervals alone, `backend="gpu"` skips vertex tables. When every
 nonempty edge link has its smallest vertex adjacent to all others via
@@ -286,7 +294,7 @@ On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E gr
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Native H1 enumeration | ≤ 10,000,000 triangles | Internal default for adaptive CUDA H1 and CPU persistence-pair queries through H1 or H2, including Numba fallback. The explicit GPU link scanner has separate limits. |
+| Native H1 enumeration | ≤ 10,000,000 triangles | CUDA H1 diagrams in `auto` switch to giotto-ph at the count pass if this limit is exceeded. CPU simplex-pair queries still raise a capacity error. The explicit GPU link scanner has separate limits. |
 | GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |

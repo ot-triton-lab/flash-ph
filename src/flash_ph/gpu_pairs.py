@@ -5,6 +5,7 @@ import torch
 
 from flash_ph.boruvka import forest_death_ranks, gpu_boruvka_mst
 from flash_ph.gpu_reduction import reduce_pairs
+from flash_ph.kernels.link_components import component_batches
 from flash_ph.kernels.links import Links
 from flash_ph.persistence import SimplexPairs, _edge_vertices
 from flash_ph.rips import RipsFiltration
@@ -105,16 +106,12 @@ def _tet_batches(tets, first, witness, earliest):
     # as rows before the first unresolved birth in the filtration.
     infinity = torch.iinfo(torch.int32).max
     limit = torch.full_like(first, infinity)
-    active = witness.clone()
-    active[:int(earliest)] = -1
     for keys, a in zip(tets.triangles.split(_BATCH), witness.split(_BATCH)):
         e, w = keys >> 32, keys.int()
         root = first[e]
         bad = (w != root) & (a != root)
         limit.scatter_reduce_(0, e, torch.where(bad, w, infinity), reduce="amin")
-    for keys, a in zip(tets.triangles.split(_BATCH), active.split(_BATCH)):
-        a.masked_fill_(keys.int() < limit[keys >> 32], -1)
-    yield from tets.residuals(active, _BATCH)
+    yield from component_batches(tets, witness, limit, int(earliest), _BATCH)
 
 
 def _solve(b, dim, births, first, batches, boundary, intervals):

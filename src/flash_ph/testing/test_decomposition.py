@@ -196,3 +196,17 @@ def test_native_diagram_fails_on_capacity_loss(monkeypatch):
     monkeypatch.setattr("flash_ph._numba_utils.MAX_POOL_ENTRIES", 0)
     with pytest.raises(MemoryError, match="pivot pool"):
         rips_h1_gpu_native(*args, backend="gpu")
+
+
+def test_h2_prunes_dependent_columns_only_for_pair_queries():
+    from flash_ph.decomposition import _cliques, _component_minima
+
+    # Vertex 2 is reached from the first vertex via 4. Vertex 3 cannot
+    # use vertex 1 as a bridge because 1 is outside this candidate set.
+    adj = [{4, 1}, {0, 3}, {4}, {1}, {0, 2}]
+    assert list(_component_minima({0, 2, 3, 4}, adj)) == [0, 3]
+    pts = torch.zeros(6, 2)
+    f = rips_filtration(pts, 1.)
+    assert sum(len(s) == 4 for _, s in _cliques(f, 2)) == 15
+    assert sum(len(s) == 4 for _, s in _cliques(f, 2, prune=True)) == 10
+    _check(pts, 1., 2)
