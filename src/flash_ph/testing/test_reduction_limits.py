@@ -59,7 +59,7 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
             assert result.base.size <= len(order)
 
 
-def test_only_auto_falls_back_at_triangle_limit(complete_graph, monkeypatch):
+def test_triangle_limit_by_backend_and_device(complete_graph, monkeypatch):
     from functools import partial
 
     from flash_ph import reduce_h1_gpu as native
@@ -80,12 +80,19 @@ def test_only_auto_falls_back_at_triangle_limit(complete_graph, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("over-budget input reached the triangle table")
 
-    monkeypatch.setattr(native, "_lookup_face_ranks_gpu", unexpected)
-    actual = native.rips_h1_gpu_native(*args, backend="auto")
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "_lookup_face_ranks_gpu", unexpected)
+        actual = native.rips_h1_gpu_native(*args, backend="auto")
     assert actual.device == device
     assert actual.tolist() == [[1., float("inf")]]
-    with pytest.raises(TriangleLimitExceeded):
-        native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
+    if device.type == "cuda":
+        with pytest.raises(TriangleLimitExceeded):
+            native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
+    else:
+        # Explicit CPU reduction is not subject to the budget.
+        pairs = native.rips_h1_gpu_native(*args, backend="gpu", return_all_pairs=True)
+        assert len(pairs.birth_vertices) == len(f.edge_i) - len(mst)
+        assert (pairs.death_vertices[:, 0] < 0).sum() == 1
 
     def broken(*args):
         raise ValueError("unrelated failure")

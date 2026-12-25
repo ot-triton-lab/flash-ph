@@ -303,7 +303,7 @@ On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E gr
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Native H1 enumeration | ≤ 10,000,000 triangles | CUDA H1 diagrams in `auto` switch to giotto-ph at the count pass if this limit is exceeded. CPU simplex-pair queries still raise a capacity error. The explicit GPU link scanner has separate limits. |
+| Native H1 enumeration | ≤ 10,000,000 triangles | CUDA H1 diagrams in `auto` switch to giotto-ph at the count pass if this limit is exceeded. CPU simplex-pair queries have no triangle limit and are bounded by host memory. The explicit GPU link scanner has separate limits. |
 | GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |
