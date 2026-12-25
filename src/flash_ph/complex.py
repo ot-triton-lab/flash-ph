@@ -46,7 +46,8 @@ class RipsComplex:
         backend : str
             CUDA diagram backend for H1 or H1 + H2. Use ``'gpu'`` for
             sparse GPU reduction, ``'giotto'`` for C++, or ``'auto'``
-            for edge collapse followed by giotto-ph (default).
+            for edge collapse followed by giotto-ph or, for H1, the
+            native reducer (default).
 
         Returns None (GUDHI convention).
         """

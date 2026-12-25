@@ -99,14 +99,16 @@ def test_default_path_reduces_a_collapsed_graph(monkeypatch, backend):
         torch.testing.assert_close(a, b, rtol=0, atol=1e-6)
 
 
-def test_large_vertex_counts_use_the_native_reducer(monkeypatch):
-    from flash_ph import persistence
+@pytest.mark.parametrize("work", [200, 0])
+def test_graphs_too_large_for_giotto_stay_on_cuda(monkeypatch, work):
+    from flash_ph import persistence, reduce_h1_gpu
 
     x = _points("uniform", 60, 2, 0).cuda()
     expected = rips_persistence(x, 0.4)
-    monkeypatch.setattr(persistence, "_GIOTTO_MAX_INDEX", 1)
-    monkeypatch.setattr(persistence, "_rips_h1h2_giotto",
-                        lambda *args: pytest.fail("giotto-ph cannot index this input"))
+    monkeypatch.setattr(persistence, "_GIOTTO_MAX_H1_VERTICES", 1)
+    monkeypatch.setattr(persistence, "_giotto_diagrams",
+                        lambda *a, **k: pytest.fail("giotto-ph cannot index this input"))
+    monkeypatch.setattr(reduce_h1_gpu, "_MAX_WORK_PER_EDGE", work)
     for a, b in zip(expected, rips_persistence(x, 0.4)):
         torch.testing.assert_close(a, b, rtol=0, atol=1e-6)
 

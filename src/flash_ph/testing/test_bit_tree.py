@@ -53,3 +53,8 @@ def test_limits_are_reported():
     assert run(2, 4)[1] == 0
     assert run(1, 4)[1] == 1
     assert run(2, 3)[1] == 2
+
+    # A column that did not fit in the pool must not look reduced.
+    owner = np.full(3, -1, np.int32)
+    pivots, status = reduce_columns(order, offsets, entries, owner, 2, 0)
+    assert status == 2 and (pivots == -1).all() and (owner == -1).all()
