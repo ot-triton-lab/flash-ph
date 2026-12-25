@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from flash_ph.boruvka import gpu_boruvka_mst
+from flash_ph.boruvka import forest_death_ranks, gpu_boruvka_mst
 from flash_ph.gpu_reduction import reduce_pairs
 from flash_ph.kernels.links import Links
 from flash_ph.persistence import SimplexPairs, _edge_vertices
@@ -190,11 +190,12 @@ def higher(filt, max_dim, mst=None, *, intervals=False):
 def persistence_pairs(filt, max_dim):
     ranks = torch.arange(len(filt.edge_i), dtype=torch.int32, device=filt.edge_i.device)
     mst, _ = gpu_boruvka_mst(filt.edge_i, filt.edge_j, ranks, filt.n)
-    b = Boundaries(filt)
-    first = filt.edge_i.new_full((filt.n,), -1)
-    vertices = torch.arange(filt.n, device=first.device)
-    h0 = reduce_pairs(first, vertices, mst.split(_BATCH), b.edges)
-    result = [b.pairs(0, vertices, h0)]
+    deaths = forest_death_ranks(filt.edge_i, filt.edge_j, mst, filt.n)
+    vertices = torch.arange(filt.n, dtype=torch.int32, device=mst.device)
+    edges = filt.edge_i.new_full((filt.n, 2), -1)
+    finite = deaths >= 0
+    edges[finite] = _edge_vertices(filt, deaths[finite])
+    result = [SimplexPairs(vertices[:, None], edges)]
     if max_dim:
         result.extend(higher(filt, max_dim, mst))
     return result
