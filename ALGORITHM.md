@@ -503,8 +503,42 @@ other than the implicit first partner. They use at most 8 MiB each
 plus at most 1,023 preceding adjacency rows when a tile cuts a link.
 These figures exclude the triangle table, compacted indices, sparse
 supports and output. For wider links only the affected ranges use
-the first-witness intersection. Output retains the global triangle
-rank across tiles, batches and changes of algorithm.
+the first-witness intersection. Both paths preserve triangle order
+across tiles and batches.
+
+### Streaming explicit CUDA H2 diagrams
+
+For each edge, the scan counts its earlier common neighbours and finds
+the first one missing an earlier edge to the smallest neighbour. If
+there is no such exception, the first triangle kills H1 and every later
+triangle pairs with a tetrahedron at the same diameter. This edge
+needs no triangle storage even if another edge has an exception.
+
+A 64-bit prefix sum counts triangles in the remaining links. Move each
+cut at a multiple of 131,072 back to the start of its link and merge
+repeated cuts. Each tile contains complete links and at most 131,072
+plus n − 2 triangle keys. The component scan emits residual tetrahedra
+and marks non-first triangles with no apparent tetrahedron. Only these
+marked triangles still need classification.
+
+The reduction uses (edge rank, w) as a stable triangle row and
+(edge rank, w, x) as a tetrahedron key. Each vertex uses 16 bits.
+The two directed CSR entries per edge fit in signed 32-bit offsets,
+leaving at most 30 bits for the rank. A local column index uses at most
+16 more bits, so a sparse support entry occupies at most 62 bits.
+An apparent pivot from an earlier tile can be reconstructed from the
+first neighbour before the exception, or by intersecting the three
+sorted adjacency lists. A column with unchanged last row can skip this
+lookup on the next round since an apparent pivot would have lowered it.
+
+H2 deaths can be computed before H1. Every reduced tetrahedron boundary
+is a cycle over F2. If nonzero, its last triangle has boundary equal to
+a sum of earlier triangle boundaries, so that triangle must be an H2
+birth. Reduce the marked triangles for H1 and remove those that kill H1.
+The remaining triangles give H2 births, with infinite death for rows
+without a pivot. This removes the need for a global triangle table in
+diagram queries. The number of marked triangles, reduced supports and
+output intervals can still grow with the input.
 
 ### Sparse reduction
 
@@ -514,8 +548,11 @@ Already established pivots take precedence. Their supports come from
 earlier batches or the implicit apparent boundary. Every addition comes
 from an earlier column and strictly lowers the target pivot. Hence the
 rounds terminate, preserving the span of each prefix and the pair order.
-Only reduced non-apparent pivots survive between batches. Sparse fill
-and scans over candidate cofacets can still be large.
+Only reduced non-apparent pivots survive between batches. A sorted
+index maps each pivot row to the offset and length of its support.
+This avoids multiplying two potentially 46-bit row keys and keeps
+the supports in insertion order. Sparse fill and scans over candidate
+cofacets can still be large.
 
 Matrix export interleaves dimensions by squared diameter, then dimension.
 It retains every column through dimension max_dim + 1 and disables pruning.

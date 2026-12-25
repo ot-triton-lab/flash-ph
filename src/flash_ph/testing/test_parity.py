@@ -61,3 +61,6 @@ def test_crossover_counts_and_strict_cutoff():
     assert _counts(x, _cutoff(x, 0.4)) == (4, 0, 0)
     # Two K4 subgraphs intersect in a K3, and the longest edge is excluded.
     assert _counts(x, 4.) == (9, 7, 2)
+    assert _counts(x, 4., tile_stats=True) == (9, 7, 2, 0, 0, 0)
+    octahedron = torch.cat((torch.eye(3), -torch.eye(3)))
+    assert _counts(octahedron, 1.5, tile_stats=True) == (12, 8, 0, 2, 1, 2)

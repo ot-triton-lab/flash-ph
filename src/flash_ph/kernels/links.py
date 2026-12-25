@@ -1,6 +1,8 @@
 """Sorted link intersections for CUDA simplex queries."""
 from __future__ import annotations
 
+from itertools import pairwise
+
 import torch
 import triton
 import triton.language as tl
@@ -11,7 +13,7 @@ from flash_ph.rips import RipsFiltration
 @triton.jit
 def _link_scan(
     U, V, PTR, NBR, RANK, TRI_PTR, TRI, FIRST, OFFSETS, OUT,
-    BEGIN, END, OUT_BEGIN, SIZE, BASE,
+    BEGIN, END, OUT_BEGIN, SIZE, BASE, EDGE_BASE,
     TETS: tl.constexpr, MODE: tl.constexpr, PRUNE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -26,7 +28,7 @@ def _link_scan(
         e = (key >> 32).to(tl.int32)
         v = key.to(tl.int32)
         # Earlier triangles with the same last edge, in extra-vertex order.
-        i = tl.load(TRI_PTR + e, valid, 0)
+        i = tl.load(TRI_PTR + (e - EDGE_BASE), valid, 0)
         i_end = row.to(tl.int64)
     else:
         e = row
@@ -42,7 +44,14 @@ def _link_scan(
         k = tl.load(PTR + a, valid, 0)
         k_end = tl.load(PTR + a + 1, valid, 0)
     if MODE == 2:
-        pos = tl.load(OFFSETS + index, valid, 0) - OUT_BEGIN
+        start = tl.load(OFFSETS + index, valid, 0)
+        # Diagram tiles intentionally have empty spans for entire star links.
+        valid = valid & (tl.load(OFFSETS + index + 1, valid, 0) > start)
+        pos = start - OUT_BEGIN
+    if MODE == 3:
+        # Count every triangle in an edge link, but retain this link only
+        # if some vertex is missing an earlier edge to the first vertex.
+        limit = tl.full((BLOCK,), 2147483647, tl.int32)
     if MODE == 0:
         value = tl.full((BLOCK,), -1, tl.int32)
     else:
@@ -63,11 +72,15 @@ def _link_scan(
             # a is the implicit apparent pivot. If ax precedes e, the
             # boundary of facet+x is an XOR of earlier columns (d^2 = 0).
             check = match & (x > a) & (k < k_end)
+            if MODE == 3:
+                check = check & (limit == 2147483647)
             z = tl.load(NBR + k, check, 0)
             wait = check & (z < x)
             redundant = check & (z == x) & (tl.load(RANK + k, check, 0) < e)
             k = k + wait.to(tl.int32)
             advance = live & ~wait
+            if MODE == 3:
+                value = value + (match & ~wait).to(tl.int32)
             match = match & (x > a) & ~wait & ~redundant
 
         if MODE == 0:
@@ -76,6 +89,8 @@ def _link_scan(
             valid = valid & ~match
         elif MODE == 1:
             value = value + match.to(tl.int32)
+        elif MODE == 3:
+            limit = tl.where(match & (x < limit), x, limit)
         else:
             store = match & (pos >= 0) & (pos < SIZE)
             tl.store(OUT + pos, (row.to(tl.int64) << 32) | x.to(tl.int64), store)
@@ -84,6 +99,9 @@ def _link_scan(
         j = j + (advance & (y <= x)).to(tl.int32)
         live = valid & (i < i_end) & (j < j_end)
 
+    if MODE == 3:
+        tl.store(OFFSETS + index, limit, local < END - BEGIN)
+        value = tl.where(limit == 2147483647, 0, value)
     if MODE != 2:
         tl.store(OUT + index, value, local < END - BEGIN)
 
@@ -91,8 +109,9 @@ def _link_scan(
 class Links:
     """First, count, and ordered emission passes share one intersection."""
 
-    def __init__(self, filt: RipsFiltration, tri_ptr=None, triangles=None):
+    def __init__(self, filt: RipsFiltration, tri_ptr=None, triangles=None, *, edge_base=0):
         self.filt = filt
+        self.edge_base = edge_base
         self.tets = triangles is not None
         self.rows = len(triangles) if self.tets else len(filt.edge_i)
         self.empty = filt.edge_i.new_empty(0, dtype=torch.long)
@@ -111,7 +130,7 @@ class Links:
                 f.vert_adj_rank, self.tri_ptr, self.triangles,
                 f.edge_i if first is None else first,
                 self.empty if offsets is None else offsets, out,
-                begin, end, out_begin, out.numel(), base,
+                begin, end, out_begin, out.numel(), base, self.edge_base,
                 TETS=self.tets, MODE=mode, PRUNE=first is not None,
                 BLOCK=block, num_warps=2,
             )
@@ -126,6 +145,36 @@ class Links:
         ptr = self.empty.new_zeros(rows + 1)
         torch.cumsum(counts, 0, dtype=torch.long, out=ptr[1:])
         return ptr
+
+    def active_tiles(self, first, tile_rows):
+        """Stream edge-aligned triangle tiles, skipping root-connected stars.
+
+        Align cuts to the start of the containing link. The extra rows
+        are bounded by one link (at most n - 2), even with a tiny budget.
+        Only tile boundaries need to be read back by the host.
+        """
+        limit = torch.empty_like(first)
+        counts = self._run(3, first, limit)
+        return limit, self._tiles(counts, tile_rows)
+
+    def _tiles(self, counts, tile_rows):
+        ptr = self.empty.new_zeros(self.rows + 1)
+        torch.cumsum(counts, 0, dtype=torch.long, out=ptr[1:])
+        del counts
+        total = int(ptr[-1])
+        if not total:
+            return
+        targets = torch.arange(0, total, tile_rows, device=ptr.device)
+        cuts = torch.searchsorted(ptr, targets, right=True) - 1
+        cuts = torch.unique_consecutive(cuts)
+        bounds = torch.stack((cuts, ptr[cuts]), 1).tolist()
+        bounds.append((self.rows, total))
+        for (lo, start), (hi, end) in pairwise(bounds):
+            local = ptr[lo:hi + 1] - start
+            tri = self._run(2, offsets=ptr, begin=lo, end=hi,
+                            out_begin=start, size=end - start)
+            yield Links(self.filt, local, tri, edge_base=lo)
+            del local, tri
 
     def materialize(self, limit=(1 << 31) - 1):
         ptr = self.offsets()

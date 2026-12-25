@@ -13,6 +13,10 @@ def _columns(support, source, target, n):
     """Copy selected sparse columns, allowing repeated source indices."""
     start = torch.searchsorted(support, source * n)
     size = torch.searchsorted(support, (source + 1) * n) - start
+    return _copy(support, start, size, target, n)
+
+
+def _copy(support, start, size, target, n):
     index = torch.repeat_interleave(
         torch.arange(len(size), device=size.device), size,
     )
@@ -48,7 +52,31 @@ def _pivots(entries, n):
     return group[last], entries[last] % n
 
 
-def _reduce_batch(entries, first, past, boundary):
+class _Pivots:
+    """Sparse lookup of prior columns by low, independent of the row key range.
+
+    A streamed triangle key can use 46 bits. Multiplying two row keys to
+    index past columns would overflow int64. Sort just the pivot directory
+    and leave the variable-length supports in insertion order.
+    """
+
+    def __init__(self):
+        self.keys = None
+
+    def append(self, entries, ids, low, n):
+        starts = torch.searchsorted(entries, ids * n)
+        sizes = torch.diff(starts, append=torch.full_like(starts[:1], len(entries)))
+        if self.keys is not None:
+            starts = torch.cat((self.starts, starts + len(self.entries)))
+            sizes = torch.cat((self.sizes, sizes))
+            low = torch.cat((self.keys, low))
+            entries = torch.cat((self.entries, entries))
+        self.keys, order = low.sort()
+        self.starts, self.sizes = starts[order], sizes[order]
+        self.entries = entries
+
+
+def _reduce_batch(entries, n, apparent, past, boundary):
     """Triangular additions preserve all prefix spans, even in parallel.
 
     Every addition strictly decreases the target's low. An apparent pivot
@@ -56,14 +84,14 @@ def _reduce_batch(entries, first, past, boundary):
     the earliest column containing that row. Earlier batches contribute
     only their reduced, non-apparent pivot columns, indexed by low.
     """
-    n = len(first)
     while entries.numel():
         ids, low = _pivots(entries, n)
-        implicit = first[low] >= 0
+        partner = apparent(ids, low)
+        implicit = partner >= 0
         known = implicit
-        if past.numel():
-            previous = (torch.searchsorted(past, (low + 1) * n)
-                        != torch.searchsorted(past, low * n))
+        if past.keys is not None:
+            slot = torch.searchsorted(past.keys, low).clamp_max_(len(past.keys) - 1)
+            previous = past.keys[slot] == low
             known = implicit | previous
         source, target = _owners(ids[~known], low[~known])
         parts = [entries]
@@ -71,43 +99,54 @@ def _reduce_batch(entries, first, past, boundary):
             parts.append(_columns(entries, source, target, n))
         fixed_ids = ids[implicit]
         if fixed_ids.numel():
-            rows = low[implicit]
-            faces = boundary((rows << 32) | first[rows].long())
+            faces = boundary(partner[implicit])
             parts.append((fixed_ids[:, None] * n + faces).flatten())
-        previous = known & ~implicit
-        prior_ids = ids[previous]
-        if prior_ids.numel():
-            parts.append(_columns(past, low[previous], prior_ids, n))
+        if past.keys is not None:
+            prior_ids = ids[previous]
+            if prior_ids.numel():
+                selected = slot[previous]
+                parts.append(_copy(past.entries, past.starts[selected],
+                                   past.sizes[selected], prior_ids, n))
         if len(parts) == 1:
             return entries, ids, low
         entries = _xor(parts)
     return entries, entries, entries
 
 
+def reduced_batches(n, make_lookup, batches, boundary):
+    """Yield pivot rows and death keys. Only index a batch if another follows."""
+    past = _Pivots()
+    saved = None
+    for batch in batches:
+        if not batch.numel():
+            continue
+        if saved is not None:
+            past.append(*saved, n)
+            saved = None
+        columns = torch.arange(len(batch), device=batch.device)
+        entries = (columns[:, None] * n + boundary(batch)).flatten().sort().values
+        entries, ids, low = _reduce_batch(entries, n, make_lookup(batch), past, boundary)
+        if ids.numel():
+            yield low, batch[ids]
+            saved = entries, ids, low
+
+
 def reduce_pairs(first: Tensor, unresolved: Tensor, batches, boundary):
     """Return ordered deaths only for non-apparent births, -1 if essential."""
-    n = len(first)
     result = torch.full_like(unresolved, -1)
     remaining = len(unresolved)
     if not remaining:
         return result
-    past = result.new_empty(0)
-    for batch in batches:
-        if not batch.numel():
-            continue
-        columns = torch.arange(len(batch), device=batch.device)
-        entries = (columns[:, None] * n + boundary(batch)).flatten().sort().values
-        entries, ids, low = _reduce_batch(entries, first, past, boundary)
-        if not ids.numel():
-            continue
-        result[torch.searchsorted(unresolved, low)] = batch[ids]
-        remaining -= len(ids)
+
+    def apparent(_ids, low):
+        # A missing witness sign-extends to -1.
+        return (low << 32) | first[low].long()
+
+    for low, deaths in reduced_batches(len(first), lambda _: apparent, batches, boundary):
+        result[torch.searchsorted(unresolved, low)] = deaths
+        remaining -= len(low)
         if not remaining:
             break
-        by_low = torch.empty_like(batch)
-        by_low[ids] = low
-        new = by_low[entries // n] * n + entries % n
-        past = torch.cat((past, new)).sort().values
     return result
 
 

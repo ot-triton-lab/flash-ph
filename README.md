@@ -124,12 +124,17 @@ edge links of up to 1,024 vertices. Larger links use the original sorted
 intersection with first-witness pruning. Both paths preserve the original
 simplex identities, including ties. Matrix export keeps every column.
 
-For intervals alone, `backend="gpu"` skips vertex tables. When every
-nonempty edge link has its smallest vertex adjacent to all others via
-earlier edges, GPU H2 intervals also skip the entire triangle table.
-Otherwise H2 uses one packed key per triangle plus scan and reduction
-workspace. The packed representation supports up to 2,147,483,647
-triangles. Pair queries never allocate the full tetrahedron table or V.
+For CUDA H2 intervals, `backend="gpu"` skips vertex tables and streams
+triangles. Each edge whose first link vertex joins all others via earlier
+edges can be resolved without emitting triangles. Remaining edge links
+stay intact in tiles of at most 131,072 + n − 2 triangle keys, eight bytes
+per key. Earlier apparent pivots can be recovered from the graph even
+after a tile has been released. The graph, pending births, sparse supports
+and output still need separate storage. This bound covers only the
+triangle keys in one tile.
+
+CUDA H2 pair queries still index the full triangle table, with a limit
+of 2,147,483,647 triangles. They avoid the full tetrahedron table and V.
 Dense inputs can still require quartic scanning, and reduced columns can
 grow. A complete graph on 1,000 vertices has 165,668,499 H2 pairs including
 zero-length pairs, about 4.64 GB for the two output tensors alone.
@@ -222,9 +227,13 @@ Pruning can avoid processing many of those cliques. The fastest backend
 depends on the input, memory available and reduction work.
 
 Use `--cutoff 1.1` in place of `--density 0.23` to hold the scale fixed.
-Use `--cpu-only` for the CPU baseline and counts. Start small. Density
-selection uses pairwise distances on CPU and counting visits every triangle
-outside the timed region.
+Use `--cpu-only` for the CPU baseline and counts. Add `--tile-stats` to
+predict the explicit CUDA path's active triangle count, number of tiles
+and largest tile from the CPU graph. Multiply `max_tile_rows` by eight
+for the largest tile's key storage in bytes. The separate
+`extra_cuda_MiB` column measures peak additional PyTorch allocation on
+hardware. Start small. Density selection uses pairwise distances on CPU
+and counting visits every triangle outside the timed region.
 
 ### Historical end-to-end measurements
 
