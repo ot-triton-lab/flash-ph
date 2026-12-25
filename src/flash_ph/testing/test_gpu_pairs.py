@@ -143,3 +143,75 @@ def test_gpu_public_dispatch(monkeypatch):
     assert obj.persistence_pairs(2)[2].as_dict() == {(3, 4, 5): None}
     assert not obj.apparent_pairs(2)[2].as_dict()
     assert obj.decomposition(2).D.shape == (26, 26)
+
+
+def _ordered_link(device, n, earlier, later):
+    """Isolate the last-edge group uv of a weighted graph for kernel tests."""
+    from flash_ph.kernels.links import Links
+    from flash_ph.rips import RipsFiltration, _build_vertex_csr
+
+    # The n link vertices are all joined to u and v before uv.
+    spokes = [(x, y) for x in range(n) for y in (n, n + 1)]
+    e = len(spokes) + len(earlier)
+    edges = spokes + earlier + [(n, n + 1)] + later
+    i, j = torch.tensor(edges, device=device, dtype=torch.int32).T.contiguous()
+    ranks = torch.arange(len(edges), device=device, dtype=torch.int32)
+    d2 = ranks.float() + 1
+    csr = _build_vertex_csr(i, j, ranks, d2, n + 2)
+    f = RipsFiltration(i, j, d2, *csr, n + 2)
+    ptr = torch.zeros(len(edges) + 1, dtype=torch.int64, device=device)
+    ptr[e + 1:] = n
+    tri = (e << 32) | torch.arange(n, device=device)
+    first = torch.full_like(i, -1)
+    first[e] = 0
+    witness = [-1] * n
+    for x, w in sorted(earlier, reverse=True):
+        witness[w] = x
+    return Links(f, ptr, tri), first, torch.tensor(witness, device=device, dtype=torch.int32)
+
+
+def test_link_components_cross_words_and_batches(device, monkeypatch):
+    from flash_ph import gpu_pairs as gpu
+    from flash_ph.kernels import link_components
+
+    # 0 and 2 connect via the later vertex 65. A path through 3 is invalid
+    # since it is not an extension. The edge 0-31 is too late to count.
+    candidates = [0, 2, 31, 32, 40, 63, 64, 65, 66]
+    earlier = [(0, 65), (2, 65), (0, 3), (3, 32), (40, 66)]
+    earlier += [(x, w) for w in [67, 68, 69] for x in candidates]
+    args = _ordered_link(device, 70, earlier, [(0, 31)])
+    monkeypatch.setattr(gpu, "_BATCH", 3)
+    monkeypatch.setattr(link_components, "_MASK_WORDS", 4)  # one 128-bit row
+    batches = list(gpu._tet_batches(*args, 68))
+    assert all(0 < len(batch) <= 3 for batch in batches)
+    expected = [(w << 32) | x for w in (68, 69) for x in (31, 32, 40, 63, 64)]
+    assert torch.cat(batches).tolist() == expected
+
+
+def test_link_component_fallback_keeps_order(device, monkeypatch):
+    from flash_ph import gpu_pairs as gpu
+    from flash_ph.kernels import link_components
+
+    edges = [(0, 4), (1, 4), (2, 4), (3, 4), (0, 2)]
+    args = _ordered_link(device, 5, edges, [])
+    monkeypatch.setattr(gpu, "_BATCH", 1)
+    monkeypatch.setattr(link_components, "_MAX_WIDTH", 4)
+    assert torch.cat(list(gpu._tet_batches(*args, 4))).tolist() == [
+        (4 << 32) | 1, (4 << 32) | 3,
+    ]
+
+
+def test_mixed_link_widths_preserve_global_ranks(device, monkeypatch):
+    from flash_ph import gpu_pairs as gpu
+    from flash_ph.kernels import link_components
+
+    monkeypatch.setattr(gpu, "_BATCH", 3)
+    monkeypatch.setattr(link_components, "_MAX_WIDTH", 4)
+    points = torch.randint(0, 5, (11, 3), generator=torch.Generator().manual_seed(11)).float()
+    f = rips_filtration(points.to(device), 6.5)
+    sizes = gpu.Links(f).offsets().diff()
+    assert (sizes > 4).any() and ((sizes >= 3) & (sizes <= 4)).any()
+    result = gpu.persistence_pairs(f, 2)
+    _, _, _, pairs, _ = _reference(points, 6.5, 2)
+    for table, expected in zip(result, pairs):
+        assert table.as_dict() == expected

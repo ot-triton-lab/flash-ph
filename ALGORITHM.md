@@ -17,7 +17,7 @@ The naive approach builds the full filtration (all simplices ordered by diameter
 - Number of edges: $\binom{n}{2} = O(n^2)$
 - Number of triangles: $\binom{n}{3} = O(n^3)$
 - Number of tetrahedra: $\binom{n}{4} = O(n^4)$
-- Column reduction: $O(n^3)$ for H1, $O(n^4)$ for H2 in the worst case
+- Reduction work also depends on the number of pivot collisions and the growth of column supports. Clique counts alone do not bound the cost per column.
 
 This is why persistent homology is expensive. The art is in **never building most of this**.
 
@@ -53,7 +53,7 @@ Before column reduction, the complex can be simplified by **edge collapse**: rem
 
 ## 3. flash-ph Pipeline: GPU Acceleration
 
-The automatic CUDA diagram pipeline uses GPU edge enumeration and forest construction. Higher-dimensional reduction can run on the CPU. Explicit GPU queries use the sparse column operations described in Section 8.
+The automatic CUDA diagram pipeline uses GPU edge enumeration and forest construction. For H1 alone, the triangle count pass checks the materialization budget before allocating output. If it would exceed 10,000,000 triangles, `auto` reuses the existing graph for giotto-ph. This also applies when high degrees route the count through Numba. Higher-dimensional reduction can run on the CPU. Explicit GPU queries use the sparse column operations described in Section 8.
 
 ```
                     ┌─────────────────────────────────┐
@@ -476,6 +476,37 @@ with an apparent tetrahedron is an H2 birth and cannot kill H1.
 When all nonempty links have this smallest vertex adjacent to every
 other link vertex, H1 deaths are exactly the first triangles and every
 H2 birth is apparent. Interval queries then need only the edge graph.
+
+### Component pruning for H2
+
+Fix the last triangle uvw of a tetrahedron and let e be the rank of uv.
+Take the earlier common neighbours of u and v, restrict to x < w with
+rank(wx) < e, and join x to y exactly when rank(xy) < e. Keep the
+smallest x in each connected component. This is the representative rule
+for a [reduced Rips filtration](https://arxiv.org/abs/2412.07805) with
+the package's ordering of ties.
+
+To see why the simplex identities survive, take adjacent x and y.
+The boundaries of uvwx and uvwy differ by a sum of earlier columns,
+using the boundary of the boundary of uvwxy over F2. Dropping u or v
+decreases the last edge rank. Dropping w gives uvxy, earlier because
+both x and y precede w. Along a path the intermediate columns cancel,
+even if some path vertices follow the endpoint being discarded.
+The component minimum therefore spans the same prefix together with
+earlier columns. Each omitted column would have reduced to zero.
+All triangle rows stay available for later boundaries.
+
+CPU H2 pairs traverse these components as sets. CUDA packs each
+edge link into 32-bit adjacency words for widths up to 1,024.
+One bitmap describes adjacency and another records representatives
+other than the implicit first partner. They use at most 8 MiB each
+plus at most 1,023 preceding adjacency rows when a tile cuts a link.
+These figures exclude the triangle table, compacted indices, sparse
+supports and output. For wider links only the affected ranges use
+the first-witness intersection. Output retains the global triangle
+rank across tiles, batches and changes of algorithm.
+
+### Sparse reduction
 
 Each residual batch stores sorted (column, row) entries. In each round,
 columns with a shared last nonzero row add the earliest such column.
