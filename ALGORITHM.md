@@ -163,11 +163,12 @@ The scan needs no spanning forest, since an edge with this witness cannot
 be a forest edge. The CUDA simplex query runs the intersection to its
 first match or exhaustion, with no fixed degree cap.
 
-### Stage 3c: Adaptive Numba Residual Reduction
+### Stage 3c: Residual Column Reduction on the CPU
 
-This reducer remains available as the internal function `rips_h1_gpu_native`. Automatic H1 diagrams call it only above about 600,000 points, where triangle indices exceed giotto-ph's 55 bits. Other public diagram calls use Stage 4.
-
-The ~2% of edges that are not apparent pairs require actual cohomology column reduction. This is done on CPU with Numba, with an adaptive time-budget fallback to giotto-ph:
+`rips_h1_gpu_native` reduces the edges that are not apparent pairs. Automatic
+H1 diagrams use it when more than half of the edges survive the collapse in
+Stage 4, as in high-dimensional random data, and above about 600,000 points,
+where triangle indices exceed giotto-ph's 55 bits.
 
 ```
 For each non-apparent edge e (in reverse filtration order):
@@ -180,17 +181,20 @@ For each non-apparent edge e (in reverse filtration order):
         e is an essential feature (never killed)
 ```
 
-The Numba reducer combines sorted supports by symmetric difference. Its output arrays are sized to the supplied column order, so each chunk retains storage proportional to its own length.
+For diagrams, the working column is a bit set over all triangles under a
+64-ary tree of occupancy words (Bauer, Kerber, Reininghaus and Wagner, PHAT).
+An XOR flips one bit per entry of the added column, and finding the pivot reads
+one word per tree level. The working column is never merged or copied during
+the reduction. Apparent columns are read directly from the cofacet table, so
+only reduced columns are stored.
 
-**Adaptive time-budget fallback** (`backend='auto'`): the reduction cost per column is topology-dependent and unpredictable — O(3) manifolds in d=9 can have columns that take 6000ms each while sphere data takes 0.25ms/column. Since no static metric predicts this, flash-ph uses time-budget monitoring:
+The cost depends on the topology and no static metric predicts it. `auto`
+therefore stops after 200 added entries per edge of the graph and reduces the
+collapsed graph with giotto-ph. It does the same above 10,000,000 triangles.
+The limit counts work, not time, so the choice is reproducible.
 
-1. Estimate giotto-ph cost: `E × _GIOTTO_US_PER_EDGE` (calibrated at ~7 μs/edge on A100)
-2. For estimates below 200 ms, use one unbudgeted call. Otherwise process up to 100 residual columns per chunk.
-3. Divide the remaining estimate across remaining chunks, with a 300 ms floor per chunk.
-4. Within Numba, `time.perf_counter()` is checked every 100 XOR iterations via `objmode`
-5. Fall back to giotto-ph for the full H1 if a column times out or cumulative chunk time exceeds the estimate.
-
-This catches catastrophically expensive columns that no external post-call check can detect.
+CPU simplex-pair queries keep the merge-based Numba reducer, which combines
+sorted supports by symmetric difference and has no work limit.
 
 ### Stage 4: Edge Collapse and giotto-ph Reduction (Automatic Diagrams)
 
@@ -214,7 +218,8 @@ the serial result. Graphs with at most 1,024 edges form a single block and
 are not collapsed. Graphs with a vertex degree above 2,048 skip the kernel
 and use giotto-ph's own collapse.
 
-The surviving edges form a COO matrix for `gph.ripser_parallel`, which runs
+For H1, if more than half of the edges survive, `auto` uses Stage 3c on the
+original graph. Otherwise the surviving edges form a COO matrix for `gph.ripser_parallel`, which runs
 on one thread. With giotto-ph 0.2.4 we saw runs on 8 or more threads
 occasionally lose intervals on a sparse 50,000-point input.
 
@@ -300,10 +305,11 @@ sparse supports, simplex keys and requested outputs.
 ### CPU Memory
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
-In chunked native H1 reduction the accumulated output buffers scale with
-the number of residual columns. The hash table, pivot pool and scratch
-columns have separate capacities. Exceeding the native pool or column
-capacity raises `MemoryError`.
+The accumulated output of native H1 reduction scales with the number of
+residual columns. The diagram reducer also needs about one bit per triangle
+for its working column, plus a pool for reduced columns that grows on demand.
+If the pool exceeds its capacity, `auto` falls back to giotto-ph and the other
+modes raise `MemoryError`.
 
 ### CUDA reduction tradeoffs
 

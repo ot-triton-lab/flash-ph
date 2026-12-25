@@ -205,7 +205,7 @@ For persistence diagrams, the execution path depends on the device and dimension
 
 - **Edge enumeration** processes the upper triangle of the distance grid in slabs. Two int32 buffers for tile counts and prefixes use at most 8 MiB plus 8 bytes together, excluding outputs and temporary storage used by PyTorch. Large grids recompute counts for each slab. Distance work remains quadratic in the number of points.
 - **H0** uses the Borůvka spanning forest with edge ranks as weights. Each round contracts all selected edges, including conflicting proposals for the same root.
-- **Automatic CUDA diagrams** collapse edges with a Triton kernel, then reduce H1 and H2 with giotto-ph. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse instead. CPU diagrams use giotto-ph for both steps.
+- **Automatic CUDA diagrams** collapse edges with a Triton kernel, then reduce H1 and H2 with giotto-ph. If more than half of the edges survive, H1 uses a native reducer on the original graph instead. Graphs with a vertex degree above 2,048 use the serial giotto-ph collapse. CPU diagrams use giotto-ph for both steps.
 - **giotto-ph runs on one thread.** With version 0.2.4 we saw runs on 8 or more threads occasionally lose intervals on a sparse 50,000-point input.
 - **Explicit CUDA diagrams** with `backend="gpu"`, simplex queries and matrix export use the original graph without collapse. The timings below predate the sparse GPU reduction path.
 
@@ -303,7 +303,7 @@ On a 2D manifold, edge density is **fixed by the threshold** (not by n), so E gr
 | Constraint | Limit | Reason |
 |-----------|-------|--------|
 | n for H2 | < 65,536 | 16-bit vertex packing in int64 keys |
-| Native H1 enumeration | ≤ 10,000,000 triangles | Applies to the native H1 reducer, which automatic CUDA diagrams use only above about 600,000 points. Larger triangle counts then fall back to giotto-ph. CPU simplex-pair queries have no triangle limit and are bounded by host memory. The explicit GPU link scanner has separate limits. |
+| Native H1 enumeration | ≤ 10,000,000 triangles | Applies to the native H1 reducer, which automatic CUDA diagrams use when few edges collapse or above about 600,000 points. Larger triangle counts then fall back to giotto-ph. CPU simplex-pair queries have no triangle limit and are bounded by host memory. The explicit GPU link scanner has separate limits. |
 | GPU memory | Device dependent | Account for the graph, requested outputs, support growth and temporary storage. |
 | High-d random data | **~1M points** | 5s, 26GB on A100-80GB (d=4, sparse threshold) |
 | Low-d manifold (topology-preserving) | **~1K points** | Density fixed by manifold geometry |

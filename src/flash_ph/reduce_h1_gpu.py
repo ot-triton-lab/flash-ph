@@ -5,29 +5,19 @@ Pipeline (cohomology approach — columns = edges, cofacets = triangles):
 2. GPU face rank lookup → triangle face edge ranks
 3. GPU cofacet CSR construction → edge-to-triangle adjacency
 4. GPU apparent pair pre-detection (scatter-max + vectorized comparison)
-5. Adaptive backend: chunked Numba reduction with time-budget monitoring
-6. Cohomology reduction (GPU apparent pairs + Numba residual)
-7. Assembly → H1 persistence diagram
+5. Cohomology reduction of the residual columns on the CPU
+6. Assembly → H1 persistence diagram
 
 Uses cohomology (Ripser convention): process edges in reverse filtration
-order, pivot = SMALLEST cofacet. This processes E edge columns (~33K for
-o3_1024) instead of T triangle columns (~354K), with ~98% apparent pairs
-leaving only ~600 residual columns for Numba.
+order, pivot = SMALLEST cofacet. This processes E edge columns instead of T
+triangle columns, and most of them are apparent pairs.
 
-Adaptive backend: for topology-dependent hard cases (e.g. O(3) d=9 with
-long XOR reduction chains), the Numba residual reducer can be 16,000x slower
-per column than the baseline. Since no static metric can predict this,
-we use time-budget monitoring: residual columns are processed in chunks of
-100, with each Numba call receiving a time budget equal to the remaining
-giotto-ph time estimate. The Numba function checks `time.perf_counter()`
-(via objmode) every 100 XOR iterations and aborts if the budget is exceeded.
-This catches catastrophically expensive single columns (e.g. 6000ms for
-o3_4096 col 2196) that no external post-call check can detect.
-Override via ``backend='gpu'`` or ``'giotto'``.
+Diagrams reduce the residual columns with a bit-tree working column. The cost
+depends on the topology and no static metric predicts it, so ``backend='auto'``
+stops after a fixed amount of work per edge and falls back to giotto-ph.
+Simplex pair queries use the merge-based Numba reducer without a limit.
 """
 from __future__ import annotations
-
-import time
 
 import numpy as np
 import torch
@@ -43,22 +33,9 @@ from flash_ph.rips import RipsFiltration
 # Adaptive backend constants
 # ---------------------------------------------------------------------------
 
-# Estimated giotto-ph cost per edge (μs). Calibrated on A100-80GB.
-# Actual range: 7–35 μs/edge (higher for small E due to fixed overhead).
-_GIOTTO_US_PER_EDGE = 7.0
-
-# Minimum giotto-ph estimate (ms) to trigger budget-monitored chunked
-# reduction. Below this, both backends finish in <200ms and the
-# overhead from chunking (multiple Numba calls, objmode time checks)
-# is not worthwhile.
-_MIN_GIOTTO_EST_MS = 200.0
-
-# Number of residual columns per Numba call. Each call passes a
-# per-chunk slice of the column order, so the Numba loop iterates
-# over only _CHUNK_SIZE entries (not all residual columns). The
-# intra-column objmode budget check catches catastrophic columns
-# within the chunk.
-_CHUNK_SIZE = 100
+# Entries added per edge before 'auto' switches to giotto-ph. Random clouds in
+# 5 to 50 dimensions needed fewer than 60.
+_MAX_WORK_PER_EDGE = 200
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):
@@ -354,109 +331,34 @@ def _prepare_numba_state(
 
 
 # ---------------------------------------------------------------------------
-# Chunked reduction with time-budget monitoring
+# Residual column reduction
 # ---------------------------------------------------------------------------
 
-def _reduce_chunked_with_budget(
-    residual_count: int,
-    E: int,
-    col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-    hm_keys, hm_vals, hm_cap,
-    pool_data, piv_start, piv_length, pool_ptr, num_piv,
+def _reduce_diagram(
+    cofacet_offsets, cofacet_ranks, skip_mask, is_apparent, ap_ranks, ap_pivots,
+    rank_to_filt, max_work,
 ):
-    """Chunked Numba reduction with intra-column time-budget monitoring.
+    """Return (births, deaths, essential births), or None if a limit is hit."""
+    from flash_ph import _numba_utils
+    from flash_ph._bit_tree import reduce_columns
 
-    Processes residual columns in chunks of ``_CHUNK_SIZE``. Each Numba
-    call receives a per-chunk slice of the column order (so the Numba
-    loop iterates only over the chunk's columns, not all residuals) and
-    a time budget equal to the remaining giotto-ph time estimate.
-
-    Inside the Numba function, ``time.perf_counter()`` is checked via
-    ``objmode`` every 100 XOR iterations. If the budget is exceeded
-    mid-reduction, the function returns ``pool_ptr = -1`` as a timeout
-    sentinel, and this function returns ``None`` to signal fallback.
-
-    Returns
-    -------
-    results : tuple or None
-        ``(pair_births, pair_deaths, ess_births)`` numpy arrays if completed
-        within budget, or ``None`` to signal giotto-ph fallback.
-    """
-    from flash_ph.cohomology_general import (
-        _general_cohomology_reduce_v2,
+    E = skip_mask.numel()
+    T = rank_to_filt.numel() - E
+    owner = torch.full((T,), -1, dtype=torch.int32, device=skip_mask.device)
+    owner[ap_pivots.long() - E] = ap_ranks
+    residual = (~(is_apparent | skip_mask)).nonzero().flatten().flip(0)
+    pivots, status = reduce_columns(
+        residual.cpu().numpy(), cofacet_offsets.cpu().numpy(),
+        (cofacet_ranks - E).cpu().numpy(), owner.cpu().numpy(),
+        max_work, _numba_utils.MAX_POOL_ENTRIES,
     )
-
-    giotto_est_ms = E * _GIOTTO_US_PER_EDGE / 1000.0
-
-    # For small complexes, both backends are fast — skip chunking overhead.
-    # Also skip if giotto-ph is unavailable (no fallback target).
-    try:
-        import gph  # noqa: F401
-    except ImportError:
-        return _reduce_full(
-            col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-            hm_keys, hm_vals, hm_cap,
-            pool_data, piv_start, piv_length, pool_ptr, num_piv,
-        )
-
-    if giotto_est_ms < _MIN_GIOTTO_EST_MS:
-        return _reduce_full(
-            col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-            hm_keys, hm_vals, hm_cap,
-            pool_data, piv_start, piv_length, pool_ptr, num_piv,
-        )
-
-    K = col_np.shape[0]
-
-    # Build slim_order: only residual columns in descending rank order.
-    full_col_order = np.argsort(col_np)[::-1].copy()
-    residual_indices = []
-    for ki in range(K):
-        idx = full_col_order[ki]
-        if not skip_np[idx]:
-            residual_indices.append(idx)
-    slim_order = np.array(residual_indices, dtype=np.intp)
-
-    all_pb, all_pd, all_eb = [], [], []
-    cumul_ms = 0.0
-
-    for start in range(0, residual_count, _CHUNK_SIZE):
-        end = min(start + _CHUNK_SIZE, residual_count)
-
-        # Per-chunk order slice: Numba iterates only over these columns
-        chunk_order = slim_order[start:end].copy()
-
-        # Fair-share time budget: divide remaining time evenly across
-        # remaining chunks, with a 300ms floor to absorb system jitter.
-        remaining_chunks = max(1, (residual_count - start + _CHUNK_SIZE - 1) // _CHUNK_SIZE)
-        remaining_s = max(0.3, (giotto_est_ms - cumul_ms) / 1000.0 / remaining_chunks)
-
-        t0 = time.perf_counter()
-        pb, pd, eb, _, pool_ptr, num_piv = _general_cohomology_reduce_v2(
-            col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-            hm_keys, hm_vals, hm_cap,
-            pool_data, piv_start, piv_length, pool_ptr, num_piv,
-            chunk_order,
-            budget_s=remaining_s,
-        )
-        chunk_ms = (time.perf_counter() - t0) * 1000.0
-        cumul_ms += chunk_ms
-
-        # Intra-column timeout: Numba hit budget mid-XOR-loop
-        if pool_ptr == -1:
-            return None
-
-        all_pb.append(pb)
-        all_pd.append(pd)
-        all_eb.append(eb)
-
-        # Cumulative safety net
-        if cumul_ms > giotto_est_ms:
-            return None
-
-    return (np.concatenate(all_pb) if all_pb else np.empty(0, dtype=np.int32),
-            np.concatenate(all_pd) if all_pd else np.empty(0, dtype=np.int32),
-            np.concatenate(all_eb) if all_eb else np.empty(0, dtype=np.int32))
+    if status:
+        return None
+    pivots = torch.from_numpy(pivots).to(residual.device)
+    paired = pivots >= 0
+    births, deaths = residual[paired], pivots[paired] + E
+    positive = rank_to_filt[deaths] > rank_to_filt[births]
+    return births[positive], deaths[positive], residual[~paired]
 
 
 def _reduce_full(
@@ -485,14 +387,13 @@ def _reduce_full(
 
 def rips_h1_gpu_native(
     filt, n, mst_idx, max_edge_length, device, backend='auto', *,
-    return_all_pairs=False,
+    return_all_pairs=False, fallback=None,
 ):
     """GPU-native H1 persistence for Rips complexes (with adaptive fallback).
 
     Uses cohomology reduction: columns = edges, cofacets = triangles.
-    Pre-computes apparent pairs on GPU, then uses a timed trial of Numba
-    residual columns to decide whether to continue GPU-native or fall back
-    to giotto-ph.
+    Pre-computes apparent pairs on GPU, then reduces the residual columns on
+    the CPU, within a work limit if ``backend`` is ``'auto'``.
 
     Parameters
     ----------
@@ -502,12 +403,15 @@ def rips_h1_gpu_native(
     max_edge_length : float — threshold for giotto-ph fallback
     device : torch.device
     backend : str
-        ``'auto'`` (default) — check the triangle budget, then time residual work.
-        ``'gpu'`` — always use GPU-native (Numba residual).
+        ``'auto'`` (default) — limit the triangle count and the residual work.
+        ``'gpu'`` — always use the native reducer, without a work limit.
         ``'giotto'`` — always use giotto-ph C++ reduction.
     return_all_pairs : bool
         Return SimplexPairs including zero-length pairs. Requires the
         native backend (``'gpu'``), including when run on CPU.
+    fallback : callable, optional
+        Returns the diagram if ``'auto'`` exceeds a limit. The default runs
+        giotto-ph on ``filt``.
 
     Returns
     -------
@@ -521,9 +425,13 @@ def rips_h1_gpu_native(
     if return_all_pairs and backend != 'gpu':
         raise ValueError("Simplex pairs require the native backend ('gpu')")
 
+    if fallback is None:
+        def fallback():
+            return _fallback_giotto_h1(filt, n, max_edge_length, device)
+
     # Early exit: always use giotto-ph if requested
     if backend == 'giotto':
-        return _fallback_giotto_h1(filt, n, max_edge_length, device)
+        return fallback()
 
     E = filt.edge_i.shape[0]
     edge_i = filt.edge_i
@@ -540,7 +448,7 @@ def rips_h1_gpu_native(
     except TriangleLimitExceeded:
         if backend != 'auto':
             raise
-        return _fallback_giotto_h1(filt, n, max_edge_length, device)
+        return fallback()
     T = tri_max_rank.numel()
 
     # Edge filtration values
@@ -600,40 +508,31 @@ def rips_h1_gpu_native(
     if return_all_pairs:
         ap_births, ap_deaths = col_ranks[is_apparent], ap_pivots
 
-    # --- Step 8: Prepare Numba state (CPU transfer + pool prepopulation) ---
-    numba_state = _prepare_numba_state(
-        col_ranks, cofacet_offsets, cofacet_ranks,
-        skip_mask, rank_to_filt, cof_max_face, is_apparent,
-    )
-    (col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-     hm_keys, hm_vals, hm_cap,
-     pool_data, piv_start, piv_length, pool_ptr, num_piv) = numba_state
-
-    # --- Step 9+10: Numba residual reduction (with budget monitoring) ---
-    if backend == 'auto':
-        residual_count = int((~is_apparent & ~skip_mask).sum().item())
-        result = _reduce_chunked_with_budget(
-            residual_count, E,
-            col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-            hm_keys, hm_vals, hm_cap,
-            pool_data, piv_start, piv_length, pool_ptr, num_piv,
+    # --- Step 8: Reduce the residual columns on the CPU ---
+    if return_all_pairs:
+        numba_state = _prepare_numba_state(
+            col_ranks, cofacet_offsets, cofacet_ranks,
+            skip_mask, rank_to_filt, cof_max_face, is_apparent,
+        )
+        births, deaths, ess_births = (
+            torch.from_numpy(a).to(device)
+            for a in _reduce_full(*numba_state, return_all_pairs=True)
+        )
+    else:
+        result = _reduce_diagram(
+            cofacet_offsets, cofacet_ranks, skip_mask, is_apparent,
+            col_ranks[is_apparent], ap_pivots, rank_to_filt,
+            _MAX_WORK_PER_EDGE * E if backend == 'auto' else torch.iinfo(torch.int64).max,
         )
         if result is None:
-            return _fallback_giotto_h1(filt, n, max_edge_length, device)
-        numba_pb, numba_pd, numba_eb = result
-    else:
-        result = _reduce_full(
-            col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
-            hm_keys, hm_vals, hm_cap,
-            pool_data, piv_start, piv_length, pool_ptr, num_piv,
-            return_all_pairs=return_all_pairs,
-        )
-        numba_pb, numba_pd, numba_eb = result
+            if backend == 'gpu':
+                raise MemoryError("Native reduction pivot pool exhausted")
+            return fallback()
+        births, deaths, ess_births = result
 
-    # --- Step 11: Merge GPU apparent pairs + Numba results ---
-    pair_births = torch.cat((ap_births, torch.from_numpy(numba_pb).to(device)))
-    pair_deaths = torch.cat((ap_deaths, torch.from_numpy(numba_pd).to(device)))
-    ess_births = torch.from_numpy(numba_eb).to(device)
+    # --- Step 9: Merge apparent and residual pairs ---
+    pair_births = torch.cat((ap_births, births))
+    pair_deaths = torch.cat((ap_deaths, deaths))
 
     if return_all_pairs:
         triangle_rows = tri_sort_perm[pair_deaths.long() - E]
@@ -641,7 +540,7 @@ def rips_h1_gpu_native(
             filt, triangles, pair_births, triangle_rows, ess_births,
         )
 
-    # --- Step 12: Convert global ranks → filtration values → H1 diagram ---
+    # --- Step 10: Convert global ranks → filtration values → H1 diagram ---
     parts = []
 
     if pair_births.numel() > 0:
