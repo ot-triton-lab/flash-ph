@@ -132,7 +132,9 @@ def _prepopulate_apparent_pool(
 # ---------------------------------------------------------------------------
 
 @njit(cache=True)
-def _enumerate_rips_triangles(edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E):
+def _enumerate_rips_triangles(
+    edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E, max_triangles=10_000_000,
+):
     """Enumerate all triangles in the Rips complex from CSR adjacency.
 
     For each edge (u,v) with u<v, finds common neighbors w > v via CSR
@@ -157,6 +159,11 @@ def _enumerate_rips_triangles(edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E):
             if nu == nv:
                 if nu > v:
                     count += 1
+                    if count > max_triangles:
+                        raise ValueError(
+                            "Triangle count exceeds max_triangles. Reduce max_edge_length "
+                            "or increase max_triangles."
+                        )
                 iu += 1
                 iv += 1
             elif nu < nv:
@@ -209,7 +216,7 @@ def _enumerate_rips_triangles(edge_i, edge_j, adj_ptr, adj_idx, adj_rank, E):
 @njit(cache=True)
 def _enumerate_rips_tetrahedra(
     tri_v0, tri_v1, tri_v2, tri_max_rank,
-    adj_ptr, adj_idx, adj_rank, T,
+    adj_ptr, adj_idx, adj_rank, T, max_tetrahedra=10_000_000,
 ):
     """Enumerate all tetrahedra via triple CSR intersection.
 
@@ -240,6 +247,11 @@ def _enumerate_rips_tetrahedra(
             if na == nb == nc:
                 if na > c:
                     count += 1
+                    if count > max_tetrahedra:
+                        raise ValueError(
+                            "Tetrahedra count exceeds max_tetrahedra. Reduce max_edge_length "
+                            "or increase max_tetrahedra."
+                        )
                 ia += 1
                 ib += 1
                 ic += 1
