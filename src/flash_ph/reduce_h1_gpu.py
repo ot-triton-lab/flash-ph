@@ -34,7 +34,7 @@ import torch
 from torch import Tensor
 
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
-from flash_ph.persistence import SimplexPairs, _edge_vertices
+from flash_ph.persistence import SimplexPairs, _VALID_BACKENDS, _edge_vertices
 from flash_ph.rips import RipsFiltration
 
 
@@ -481,9 +481,6 @@ def _reduce_full(
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
-
-_VALID_BACKENDS = ('auto', 'gpu', 'giotto')
-
 
 def rips_h1_gpu_native(
     filt, n, mst_idx, max_edge_length, device, backend='auto', *,

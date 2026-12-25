@@ -12,10 +12,11 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph.rips import RipsFiltration, rips_filtration
+from flash_ph.rips import RipsFiltration, _as_points, _validate_cutoff, rips_filtration
 from flash_ph.boruvka import gpu_boruvka_mst
 
 _VERTEX_PACK_BITS = 16
+_VALID_BACKENDS = ("auto", "gpu", "giotto")
 
 
 class SimplexPairs(NamedTuple):
@@ -89,19 +90,8 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
 # ---------------------------------------------------------------------------
 
 def _prepare_rips_points(points, max_edge_length, max_dim):
-    if isinstance(points, np.ndarray):
-        points = torch.from_numpy(points).float()
-        if torch.cuda.is_available():
-            points = points.cuda()
-
-    if max_edge_length < 0:
-        raise ValueError(
-            f"max_edge_length must be non-negative, got {max_edge_length}"
-        )
-    if points.ndim != 2:
-        raise ValueError(
-            f"points must have shape (n, d), got {tuple(points.shape)}"
-        )
+    _validate_cutoff(max_edge_length)
+    points = _as_points(points)
     if max_dim not in (0, 1, 2):
         raise ValueError(f"max_dim must be 0, 1, or 2, got {max_dim}")
     if max_dim == 2 and points.shape[0] >= (1 << _VERTEX_PACK_BITS):
@@ -112,6 +102,15 @@ def _prepare_rips_points(points, max_edge_length, max_dim):
     return points
 
 
+def _sort_diagram(diagram: Tensor) -> Tensor:
+    """Lexicographic order, without mixing the two keys arithmetically."""
+    if len(diagram) < 2:
+        return diagram
+    by_death = diagram[diagram[:, 1].argsort(stable=True)]
+    return by_death[by_death[:, 0].argsort(stable=True)]
+
+
+@torch.no_grad()
 def rips_persistence(
     points,
     max_edge_length: float,
@@ -148,11 +147,14 @@ def rips_persistence(
 
     Notes
     -----
+    - Diagrams are computed without autograd, including for gradient-tracked inputs.
     - Coefficients: Z/2Z
     - Metric: Euclidean (squared internally, sqrt at output)
     - Filtration: strict ``< max_edge_length``
     - Output: ``(birth, death)`` float32, ``inf`` for essential features
     """
+    if backend not in _VALID_BACKENDS:
+        raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
     points = _prepare_rips_points(points, max_edge_length, max_dim)
     device = points.device
     n = points.shape[0]
@@ -211,31 +213,22 @@ def rips_persistence(
     if max_dim == 0:
         return [h0]
 
-    # Step 3+4: H1 (+H2)
+    # Apply the same public ordering to all higher-dimensional backends.
     if device.type == "cuda" and backend == "gpu":
         from flash_ph.gpu_pairs import higher
 
         with torch.cuda.device(device):
-            return [h0] + higher(filt, max_dim, mst_idx, intervals=True)
-
-    if max_dim == 1 and device.type == 'cuda':
-        # GPU-native H1 reduction with adaptive giotto-ph fallback
+            diagrams = higher(filt, max_dim, mst_idx, intervals=True)
+    elif device.type == "cuda" and max_dim == 1:
         from flash_ph.reduce_h1_gpu import rips_h1_gpu_native
-        h1 = rips_h1_gpu_native(
-            filt, n, mst_idx, max_edge_length, device, backend=backend,
-        )
-        return [h0, h1]
 
-    # max_dim == 2 (or CPU fallback): giotto-ph C++ backend
-    higher_dims = _rips_h1h2_giotto(
-        filt, n, max_dim, max_edge_length, device,
-    )
-    result = [h0]
-    for diag in higher_dims:
-        if diag.numel() > 0:
-            diag = diag[diag[:, 0].argsort(stable=True)]
-        result.append(diag)
-    return result
+        with torch.cuda.device(device):
+            diagrams = [rips_h1_gpu_native(
+                filt, n, mst_idx, max_edge_length, device, backend=backend,
+            )]
+    else:
+        diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
+    return [h0] + [_sort_diagram(diag) for diag in diagrams]
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:
