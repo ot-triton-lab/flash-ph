@@ -215,3 +215,109 @@ def test_mixed_link_widths_preserve_global_ranks(device, monkeypatch):
     _, _, _, pairs, _ = _reference(points, 6.5, 2)
     for table, expected in zip(result, pairs):
         assert table.as_dict() == expected
+
+
+def test_noncontiguous_pivots_across_batches():
+    """Sparse triangle keys can be too large to multiply by the row stride."""
+    from flash_ph.gpu_reduction import reduced_batches
+
+    stride = (2**30 - 1) << 16
+    rows = [stride - (1 << 38) * (i + 1) - 1 for i in range(9)]
+    g = torch.Generator().manual_seed(389)
+    columns = torch.stack([torch.randperm(len(rows), generator=g)[:4] for _ in range(40)])
+    faces = torch.tensor(rows)[columns]
+    owners, expected = {}, {}
+    for j, values in enumerate(faces.tolist()):
+        col = set(values)
+        while col:
+            low = max(col)
+            if low not in owners:
+                owners[low] = col
+                expected[low] = j
+                break
+            col ^= owners[low]
+
+    def lookup(_batch):
+        return lambda _ids, low: torch.full_like(low, -1)
+
+    for width in (1, 3, 17, 40):
+        batches = torch.arange(len(columns)).split(width)
+        result = {}
+        for low, death in reduced_batches(stride, lookup, batches, faces.__getitem__):
+            result.update(zip(low.tolist(), death.tolist()))
+        assert result == expected
+
+
+def test_streamed_links_and_implicit_pivots(device):
+    from flash_ph import gpu_pairs as gpu
+    from flash_ph.bench.bench_crossover import _tile_stats
+
+    points = torch.randint(0, 5, (12, 3), generator=torch.Generator().manual_seed(18)).float()
+    f = rips_filtration(points.to(device), 6.5)
+    links = gpu.Links(f)
+    first = links.first()
+    ptr, tri = links.materialize()
+    # A tile may start beyond the old signed 32-bit triangle rank limit.
+    offset = 1 << 34
+    shifted = links._run(2, offsets=ptr + offset, out_begin=offset, size=len(tri))
+    assert torch.equal(shifted, tri)
+    witness = gpu.Links(f, ptr, tri).first()
+    edge = tri >> 32
+    root = first[edge]
+    bad = (root != tri.int()) & (root != witness)
+    limit = torch.full_like(first, torch.iinfo(torch.int32).max)
+    limit.scatter_reduce_(0, edge[bad], tri[bad].int(), reduce="amin")
+    active = limit[edge] != torch.iinfo(torch.int32).max
+    assert active.any() and not active.all()
+
+    actual_limit, tiles = links.active_tiles(first, 3)
+    assert torch.equal(actual_limit, limit)
+    selected = []
+    for tile in tiles:
+        assert 0 < tile.rows <= 3 + f.n - 2
+        assert tile.tri_ptr[0] == 0 and tile.tri_ptr[-1] == tile.rows
+        selected.append(tile.triangles)
+    assert len(selected) > 1
+    assert torch.equal(torch.cat(selected), tri[active])
+    edges = zip(f.edge_i.tolist(), f.edge_j.tolist())
+    sizes = list(map(len, selected))
+    assert _tile_stats(f.n, edges, 3) == (sum(sizes), len(sizes), max(sizes))
+
+    low = gpu._compact(tri)
+    ids = torch.arange(len(tri), device=device)
+    last = torch.full_like(low, -1)
+    actual = gpu.apparent_tets(f, first, limit, last, ids, low)
+    expected = (low << 16) | witness.long()
+    assert torch.equal(expected, actual)
+    # No implicit pivot can persist at the same low in the next round.
+    stable = ids[expected < 0]
+    again = gpu.apparent_tets(f, first, limit, last, stable, low[stable])
+    assert (again == -1).all()
+
+
+@pytest.mark.parametrize("width", [3, 1024])
+def test_diagrams_skip_triangle_table(device, width, monkeypatch):
+    from flash_ph import gpu_pairs as gpu
+    from flash_ph.kernels import link_components
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the diagram path materialized the triangle table")
+
+    monkeypatch.setattr(gpu.Links, "materialize", unexpected)
+    monkeypatch.setattr(gpu, "_TILE_ROWS", 3)
+    monkeypatch.setattr(gpu, "_BATCH", 2)
+    monkeypatch.setattr(link_components, "_MAX_WIDTH", width)
+    # A finite H2 bar, an essential one and tied births on a denser cloud.
+    octahedron = torch.cat((torch.eye(3), -torch.eye(3)))
+    points = torch.randint(0, 5, (11, 3), generator=torch.Generator().manual_seed(11)).float()
+    for pts, cutoff in ((octahedron, 2.1), (octahedron, 1.5), (points, 6.5)):
+        order, values, _, expected, _ = _reference(pts, cutoff, 2)
+        diam = dict(zip(order, values))
+        f = rips_filtration(pts.to(device), cutoff)
+        ranks = torch.arange(len(f.edge_i), device=device, dtype=torch.int32)
+        mst, _ = gpu_boruvka_mst(f.edge_i, f.edge_j, ranks, f.n)
+        actual = gpu.higher(f, 2, mst, intervals=True)
+        for bars, pairs in zip(actual, expected[1:]):
+            ref = [(diam[b], diam.get(d, float("inf"))) for b, d in pairs.items()
+                   if d is None or diam[b] < diam[d]]
+            torch.testing.assert_close(bars, torch.tensor(ref, device=device).view(-1, 2))

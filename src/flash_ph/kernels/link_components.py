@@ -12,7 +12,7 @@ _MAX_WIDTH = 1024
 
 @triton.jit
 def _link_adjacency(
-    TRI, PTR, CSR, NBR, RANK, LIMIT, MASK, BEGIN, END,
+    TRI, PTR, CSR, NBR, RANK, LIMIT, MASK, BEGIN, END, EDGE_BASE,
     STEPS: tl.constexpr, WORDS: tl.constexpr, ROWS: tl.constexpr,
 ):
     """One bit per local link neighbour, shared by all rows of the same edge."""
@@ -24,8 +24,8 @@ def _link_adjacency(
     key = tl.load(TRI + row, valid, 0)
     e = (key >> 32).to(tl.int32)
     w = key.to(tl.int32)
-    start = tl.load(PTR + e, valid, 0)
-    stop = tl.load(PTR + e + 1, valid, 0)
+    start = tl.load(PTR + (e - EDGE_BASE), valid, 0)
+    stop = tl.load(PTR + (e - EDGE_BASE) + 1, valid, 0)
     live = valid & (tl.load(LIMIT + e, valid, 2147483647) != 2147483647)
     pos = start[:, None] + word * 32 + lane[None, :]
     test = live[:, None] & (pos < stop[:, None])
@@ -52,7 +52,8 @@ def _link_adjacency(
 
 @triton.jit
 def _component_reps(
-    TRI, PTR, WITNESS, LIMIT, ADJ, OUT, BASE, BEGIN, END,
+    TRI, PTR, PIVOTS, LIMIT, ADJ, OUT, BASE, BEGIN, END, EDGE_BASE,
+    STREAM: tl.constexpr,
     WIDTH: tl.constexpr, ROWS: tl.constexpr,
 ):
     """Keep the first extension in each component except the implicit one."""
@@ -63,9 +64,10 @@ def _component_reps(
     key = tl.load(TRI + row, valid, 0)
     e = (key >> 32).to(tl.int32)
     w = key.to(tl.int32)
-    start = tl.load(PTR + e, valid, 0)
-    live = valid & (tl.load(WITNESS + row, valid, -1) >= 0)
-    live = live & (w >= tl.load(LIMIT + e, valid, 2147483647))
+    start = tl.load(PTR + (e - EDGE_BASE), valid, 0)
+    live = valid & (w >= tl.load(LIMIT + e, valid, 2147483647))
+    if not STREAM:
+        live = live & (tl.load(PIVOTS + row, valid, -1) >= 0)
     j = tl.arange(0, WIDTH)[None, :]
     bit = 1 << (j % 32)
     offset = (row - BASE)[:, None] * WORDS + j // 32
@@ -73,6 +75,10 @@ def _component_reps(
     # S consists only of earlier link vertices adjacent to w before e.
     eligible = (j < (row - start)[:, None]) & ((neighbors & bit) != 0)
     root = tl.min(tl.where(eligible, j, WIDTH), 1)
+    if STREAM:
+        # Earlier positions are either the first triangle (an H1 death)
+        # or guaranteed apparent H2 births. Only later empty sets matter.
+        tl.store(PIVOTS + row, live & (root == WIDTH), valid)
     frontier = j == root[:, None]
     unseen = eligible & ~frontier
     keep = tl.full((ROWS, WIDTH), False, tl.int1)
@@ -96,8 +102,12 @@ def _component_reps(
     tl.store(OUT + dst, tl.sum(flags, 2), valid[:, None])
 
 
-def component_batches(tets, witness, limit, earliest, batch_size):
-    """Produce ordered residual keys with workspace independent of tet count."""
+def component_batches(tets, pivots, limit, earliest, batch_size, *, stream=False):
+    """Produce ordered residual keys with workspace independent of tet count.
+
+    Pair queries supply apparent witnesses in pivots. Diagram tiles instead
+    receive a boolean mask of non-root triangles lacking an apparent pivot.
+    """
     ptr, tri = tets.tri_ptr, tets.triangles
     sizes = ptr[1:] - ptr[:-1]
     size = int(sizes.max())
@@ -118,19 +128,28 @@ def component_batches(tets, witness, limit, earliest, batch_size):
         if hi <= cursor:
             continue
         if cursor < lo:
-            yield from _bounded(tets, witness, limit, cursor, lo, size, batch_size)
+            yield from _bounded(tets, pivots, limit, cursor, lo, size, batch_size, stream)
         begin = max(lo, cursor)
-        active = witness[begin:hi].clone()
-        for keys, a in zip(tri[begin:hi].split(batch_size), active.split(batch_size)):
-            a.masked_fill_(keys.int() < limit[keys >> 32], -1)
+        if stream:
+            active = tets._run(0, end=hi - begin, base=begin)
+        else:
+            active = pivots[begin:hi].clone()
+        for offset in range(begin, hi, batch_size):
+            end = min(offset + batch_size, hi)
+            keys = tri[offset:end]
+            a = active[offset - begin:end - begin]
+            before = keys.int() < limit[keys >> 32]
+            if stream:
+                pivots[offset:end] = ~before & (a < 0)
+            a.masked_fill_(before, -1)
         yield from tets.residuals(active, batch_size, base=begin)
         del active
         cursor = hi
     if cursor < len(tri):
-        yield from _bounded(tets, witness, limit, cursor, len(tri), size, batch_size)
+        yield from _bounded(tets, pivots, limit, cursor, len(tri), size, batch_size, stream)
 
 
-def _bounded(tets, witness, limit, first_row, stop, size, batch_size):
+def _bounded(tets, pivots, limit, first_row, stop, size, batch_size, stream):
     ptr, tri = tets.tri_ptr, tets.triangles
     f = tets.filt
     width = max(32, triton.next_power_of_2(size))
@@ -141,17 +160,17 @@ def _bounded(tets, witness, limit, first_row, stop, size, batch_size):
         end = min(begin + chunk, stop)
         # Earlier positions on a split link are still valid neighbours.
         base = max(0, begin - width + 1)
-        adj = witness.new_empty((end - base, words))
-        reps = witness.new_empty((end - begin, words))
+        adj = limit.new_empty((end - base, words))
+        reps = limit.new_empty((end - begin, words))
         _link_adjacency[(triton.cdiv(end - base, 8), words)](
             tri, ptr, f.vert_adj_ptr, f.vert_adj_idx, f.vert_adj_rank,
-            limit, adj, base, end, STEPS=(f.n - 1).bit_length(),
+            limit, adj, base, end, tets.edge_base, STEPS=(f.n - 1).bit_length(),
             WORDS=words, ROWS=8, num_warps=4,
         )
         rows = max(1, 256 // width)
         _component_reps[(triton.cdiv(end - begin, rows),)](
-            tri, ptr, witness, limit, adj, reps, base, begin, end,
-            WIDTH=width, ROWS=rows, num_warps=min(4, rows),
+            tri, ptr, pivots, limit, adj, reps, base, begin, end, tets.edge_base,
+            STREAM=stream, WIDTH=width, ROWS=rows, num_warps=min(4, rows),
         )
         del adj
         # Compact before decoding. Column order is (triangle rank, extra
@@ -164,7 +183,7 @@ def _bounded(tets, witness, limit, first_row, stop, size, batch_size):
             pos, bit = torch.where(((packed[ids, None] >> shifts) & 1) != 0)
             word = ids[pos]
             row = begin + word // words
-            idx = ptr[tri[row] >> 32] + 32 * (word % words) + bit
+            idx = ptr[(tri[row] >> 32) - tets.edge_base] + 32 * (word % words) + bit
             keys = (row << 32) | (tri[idx] & 0xFFFFFFFF)
             yield from keys.split(batch_size)
         del packed, reps, occupied

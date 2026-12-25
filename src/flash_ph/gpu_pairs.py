@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import torch
 
+from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS
 from flash_ph.boruvka import forest_death_ranks, gpu_boruvka_mst
-from flash_ph.gpu_reduction import reduce_pairs
+from flash_ph.gpu_reduction import reduce_pairs, reduced_batches
+from flash_ph.kernels.implicit import apparent_tets
 from flash_ph.kernels.link_components import component_batches
 from flash_ph.kernels.links import Links
 from flash_ph.persistence import SimplexPairs, _edge_vertices
@@ -43,19 +45,27 @@ class Boundaries:
         i, j = self.filt.edge_i[e], self.filt.edge_j[e]
         return torch.stack((e, self._rank(i, w), self._rank(j, w)), 1)
 
-    def tetrahedra(self, keys):
-        t, x = keys >> 32, keys.int()
-        tri = self.tri[t]
-        e, w = tri >> 32, tri.int()
+    def _other_faces(self, e, w, x):
         i, j = self.filt.edge_i[e], self.filt.edge_j[e]
         wx = self._rank(w, x)
-        other = torch.stack((
+        return torch.stack((
             (e << 32) | x.long(),
             _triangle_key(i, w, x, self._rank(i, w), self._rank(i, x), wx),
             _triangle_key(j, w, x, self._rank(j, w), self._rank(j, x), wx),
         ), 1)
+
+    def tetrahedra(self, keys):
+        t, x = keys >> 32, keys.int()
+        tri = self.tri[t]
+        other = self._other_faces(tri >> 32, tri.int(), x)
         ranks = torch.searchsorted(self.tri, other)
         return torch.cat((t[:, None], ranks), dim=1)
+
+    def streamed_tetrahedra(self, keys):
+        # No dense triangle ranks. Each face has an ordered (edge, vertex) key.
+        e, w, x = keys >> 32, (keys >> 16).int() & 65535, keys.int() & 65535
+        other = self._other_faces(e, w, x)
+        return torch.cat(((keys >> 16)[:, None], _compact(other)), dim=1)
 
     def vertices(self, dim, keys):
         if dim == 0:
@@ -82,16 +92,12 @@ class Boundaries:
         return SimplexPairs(birth, death)
 
 
-def _intervals(b, dim, rows, deaths):
+def _edge_intervals(d2, birth_edge, death_edge):
     # All implicit pairs have equal endpoints. No vertex table is needed.
-    d2 = b.filt.edge_dist_sq
-    birth_edge = rows if dim == 1 else b.tri[rows] >> 32
     birth = d2[birth_edge].sqrt()
     death = torch.full_like(birth, float("inf"))
-    finite = deaths >= 0
-    latest = deaths[finite] >> 32
-    death_edge = latest if dim == 1 else b.tri[latest] >> 32
-    death[finite] = d2[death_edge].sqrt()
+    finite = death_edge >= 0
+    death[finite] = d2[death_edge[finite]].sqrt()
     return torch.stack((birth, death), 1)[birth < death]
 
 
@@ -114,11 +120,17 @@ def _tet_batches(tets, first, witness, earliest):
     yield from component_batches(tets, witness, limit, int(earliest), _BATCH)
 
 
-def _solve(b, dim, births, first, batches, boundary, intervals):
+def _solve(b, dim, births, first, batches, boundary, intervals=False):
     unknown = torch.where(births & (first < 0))[0]
     missing = reduce_pairs(first, unknown, batches(unknown), boundary)
     if intervals:
-        return _intervals(b, dim, unknown, missing), missing
+        # The dense H2 variant also permits replay against a supplied table.
+        birth_edge, death_edge = unknown, missing >> 32
+        if dim == 2:
+            birth_edge = b.tri[unknown] >> 32
+            finite = death_edge >= 0
+            death_edge[finite] = b.tri[death_edge[finite]] >> 32
+        return _edge_intervals(b.filt.edge_dist_sq, birth_edge, death_edge), missing
     rows = torch.where(births)[0]
     deaths = first[rows].long()
     deaths |= rows << 32
@@ -126,21 +138,101 @@ def _solve(b, dim, births, first, batches, boundary, intervals):
     return b.pairs(dim, rows, deaths), missing
 
 
+def _h1_intervals(b, mst, first, batches):
+    births = torch.ones_like(first, dtype=torch.bool)
+    births[mst] = False
+    return _solve(b, 1, births, first, lambda _: batches, b.triangles, intervals=True)
+
+
+def _compact(tri):
+    """Pack a (last edge, vertex) triangle in 46 bits, preserving its order."""
+    return ((tri >> 32) << 16) | (tri & 65535)
+
+
+def _join(pieces):
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+
+
+def _coalesce(chunks):
+    """Collect small ordered outputs from adjacent tiles into one reduction."""
+    pieces = []
+    count = 0
+    for chunk in chunks:
+        if count and count + len(chunk) > _BATCH:
+            batch = _join(pieces)
+            pieces.clear()
+            count = 0
+            yield batch
+            del batch
+        pieces.append(chunk)
+        count += len(chunk)
+    if count:
+        yield _join(pieces)
+
+
+def _stream_h2(b, links, first):
+    """Resolve H2 deaths while streaming links, then classify the births.
+
+    Over F2, a reduced tetrahedron boundary is a cycle. Its last triangle
+    must therefore be a birth, independent of the H1 reduction. H1 only
+    needs the non-root triangles with no apparent tetrahedron. Keep these
+    provisional births until the H1 deaths can be removed.
+    """
+    limit, tiles = links.active_tiles(first, _TILE_ROWS)
+    candidates = []
+
+    def tetrahedra():
+        for tets in tiles:
+            tri = tets.triangles
+            missing = torch.empty_like(tri, dtype=torch.bool)
+            for batch in component_batches(tets, missing, limit, 0, _BATCH, stream=True):
+                # Convert local ranks to stable (edge, w, x) identities before
+                # releasing the tile. The two vertex fields use 16 bits each.
+                yield (_compact(tri[batch >> 32]) << 16) | (batch & 65535)
+            pending = tri[missing]
+            if pending.numel():
+                candidates.append(pending)
+            del tets, tri, missing
+
+    def lookup(batch):
+        last = torch.full_like(batch, -1)
+        return lambda ids, low: apparent_tets(b.filt, first, limit, last, ids, low)
+
+    # The bidirectional CSR has int32 offsets, so E < 2**30. Together with
+    # 16 vertex bits and up to 16 batch-index bits this fits signed int64.
+    pivots = list(reduced_batches(
+        len(first) << 16, lookup, _coalesce(tetrahedra()), b.streamed_tetrahedra,
+    ))
+    return candidates, pivots
+
+
+def _stream_intervals(b, links, mst, first):
+    candidates, pivots = _stream_h2(b, links, first)
+    pending = _join(candidates) if candidates else links.empty
+    del candidates
+    h1, killed = _h1_intervals(b, mst, first, pending.split(_BATCH))
+    if not pending.numel():
+        return [h1, h1.new_empty((0, 2))]
+    keep = torch.ones_like(pending, dtype=torch.bool)
+    keep[torch.searchsorted(pending, killed[killed >= 0])] = False
+    rows = _compact(pending[keep])
+    del pending, keep, killed
+    deaths = torch.full_like(rows, -1)
+    for low, keys in pivots:
+        deaths[torch.searchsorted(rows, low)] = keys >> 32
+    return [h1, _edge_intervals(b.filt.edge_dist_sq, rows >> 16, deaths)]
+
+
 def higher(filt, max_dim, mst=None, *, intervals=False):
     """Without an MST only the apparent pairs are requested."""
     b = Boundaries(filt)
     links = Links(filt)
-    if max_dim == 2 and intervals:
-        # If every nonempty link has its smallest vertex adjacent to all
-        # the others, the first triangle kills H1 and every later triangle
-        # has an apparent tetrahedron. No triangle table is needed.
+    if intervals:
         first = links.first()
-        if int(links.offsets(first)[-1]) == 0:
-            essential = first < 0
-            essential[mst] = False
-            rows = torch.where(essential)[0]
-            h1 = _intervals(b, 1, rows, torch.full_like(rows, -1))
-            return [h1, h1.new_empty((0, 2))]
+        if max_dim == 2:
+            return _stream_intervals(b, links, mst, first)
+        h1, _ = _h1_intervals(b, mst, first, links.residuals(first, _BATCH))
+        return [h1]
     if max_dim == 2:
         ptr, b.tri = links.materialize()
         nonempty = torch.where(ptr[1:] > ptr[:-1])[0]
@@ -169,7 +261,7 @@ def higher(filt, max_dim, mst=None, *, intervals=False):
             for keys, extra in zip(b.tri.split(_BATCH), witness.split(_BATCH)):
                 yield keys[(extra < 0) & (keys.int() != first[keys >> 32])]
 
-    h1, missing = _solve(b, 1, births, first, triangles, b.triangles, intervals)
+    h1, missing = _solve(b, 1, births, first, triangles, b.triangles)
     result = [h1]
     if max_dim == 2:
         births = torch.ones_like(witness, dtype=torch.bool)
@@ -179,7 +271,7 @@ def higher(filt, max_dim, mst=None, *, intervals=False):
         def tetrahedra(unknown):
             yield from _tet_batches(tets, first, witness, unknown[0])
 
-        h2, _ = _solve(b, 2, births, witness, tetrahedra, b.tetrahedra, intervals)
+        h2, _ = _solve(b, 2, births, witness, tetrahedra, b.tetrahedra)
         result.append(h2)
     return result
 

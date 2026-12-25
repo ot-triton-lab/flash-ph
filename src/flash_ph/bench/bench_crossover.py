@@ -9,6 +9,7 @@ from time import perf_counter
 import torch
 
 from flash_ph import rips_persistence
+from flash_ph._limits import H2_TILE_ROWS
 from flash_ph.bench.parity import check_parity
 from flash_ph.rips import rips_filtration
 
@@ -28,7 +29,27 @@ def _cutoff(points, density):
     return (lo + hi) / 2
 
 
-def _counts(points, cutoff):
+def _tile_stats(n, edges, tile_rows=H2_TILE_ROWS):
+    """Predict explicit H2 tile sizes independently on the CPU, in edge order."""
+    adjacent = [0] * n
+    total = start = peak = tiles = 0
+    for i, j in edges:
+        link = adjacent[i] & adjacent[j]
+        root = link & -link
+        if link and (link ^ root) & ~adjacent[root.bit_length() - 1]:
+            end = total + link.bit_count()
+            # A target in [total, end) starts a tile at this link's first row.
+            if total + (-total % tile_rows) < end:
+                peak = max(peak, total - start)
+                start = total
+                tiles += 1
+            total = end
+        adjacent[i] |= 1 << j
+        adjacent[j] |= 1 << i
+    return total, tiles, max(peak, total - start)
+
+
+def _counts(points, cutoff, *, tile_stats=False):
     """Count cliques once by increasing vertex ID, outside the timed region."""
     graph = rips_filtration(points, cutoff)
     forward = [0] * len(points)
@@ -43,7 +64,10 @@ def _counts(points, cutoff):
             bit = common & -common
             common ^= bit
             tetrahedra += (common & forward[bit.bit_length() - 1]).bit_count()
-    return len(edges), triangles, tetrahedra
+    counts = len(edges), triangles, tetrahedra
+    if tile_stats:
+        counts += _tile_stats(len(points), edges)
+    return counts
 
 
 def _measure(x, cutoff, backend, repeats, reference):
@@ -83,6 +107,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--tile-stats", action="store_true",
+                        help="Predict explicit CUDA triangle tile sizes on the CPU")
     args = parser.parse_args()
     if min(args.points) < 2 or max(args.points) >= 65536 or args.repeats < 1:
         parser.error("H2 needs 2 to 65,535 points here and at least one repetition")
@@ -95,12 +121,13 @@ def main():
     angles = torch.rand(max(args.points), 2, generator=torch.Generator().manual_seed(args.seed))
     angles *= 2 * torch.pi
     torus = torch.cat([angles.cos(), angles.sin()], 1) / math.sqrt(2)
-    print("n cutoff density edges triangles tetrahedra backend median_ms extra_cuda_MiB")
+    extra = " active_triangles tiles max_tile_rows" if args.tile_stats else ""
+    print(f"n cutoff density edges triangles tetrahedra{extra} backend median_ms extra_cuda_MiB")
     for n in args.points:
         x = torus[:n]
         cutoff = _cutoff(x, args.density) if args.cutoff is None else args.cutoff
-        e, t, q = _counts(x, cutoff)
-        row = f"{n} {cutoff:.9g} {e / math.comb(n, 2):.5f} {e} {t} {q}"
+        counts = _counts(x, cutoff, tile_stats=args.tile_stats)
+        row = f"{n} {cutoff:.9g} {counts[0] / math.comb(n, 2):.5f} " + " ".join(map(str, counts))
         reference, ms, _ = _measure(x, cutoff, "auto", args.repeats, None)
         print(row, "cpu", f"{ms:.3f}", "-", flush=True)
         if args.cpu_only:
