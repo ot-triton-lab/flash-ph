@@ -8,8 +8,34 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+import numpy as np
 import torch
 from torch import Tensor
+
+
+def _validate_cutoff(max_edge_length: float) -> None:
+    # Positive infinity requests all finite edges. NaN selects none silently.
+    if not (max_edge_length >= 0):
+        raise ValueError(
+            f"max_edge_length must be non-negative, got {max_edge_length}"
+        )
+
+
+def _as_points(points) -> Tensor:
+    """Convert and check coordinates at the precision used by the kernels."""
+    from_numpy = isinstance(points, np.ndarray)
+    if from_numpy:
+        points = torch.from_numpy(points)
+    if not isinstance(points, Tensor):
+        raise TypeError("points must be a NumPy array or PyTorch tensor")
+    if points.ndim != 2 or points.shape[1] == 0:
+        raise ValueError(f"points must have shape (n, d) with d >= 1, got {tuple(points.shape)}")
+    if points.is_complex():
+        raise ValueError("points must have real coordinates")
+    points = points.float()
+    if not torch.isfinite(points).all():
+        raise ValueError("points must have finite float32 coordinates")
+    return points.cuda() if from_numpy and torch.cuda.is_available() else points
 
 
 class RipsFiltration(NamedTuple):
@@ -118,10 +144,7 @@ def rips_filtration(
     RipsFiltration
         Named tuple with sorted edges and per-vertex CSR adjacency.
     """
-    if max_edge_length < 0:
-        raise ValueError(
-            f"max_edge_length must be non-negative, got {max_edge_length}"
-        )
+    _validate_cutoff(max_edge_length)
     n, d = points.shape
     device = points.device
     threshold_sq = max_edge_length * max_edge_length

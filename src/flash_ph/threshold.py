@@ -12,11 +12,15 @@ Provides two strategies for choosing ``max_edge_length``:
 """
 from __future__ import annotations
 
-import numpy as np
+import math
+
 import torch
 from torch import Tensor
 
+from flash_ph.rips import _as_points
 
+
+@torch.no_grad()
 def auto_threshold(
     points,
     k: int = 20,
@@ -55,7 +59,9 @@ def auto_threshold(
     ``k >= 50`` or ``enclosing_radius()`` to ensure the threshold is large
     enough to detect all homological features.
     """
-    pts = _to_tensor(points)
+    pts = _as_points(points)
+    if math.isnan(percentile):
+        raise ValueError("percentile cannot be NaN")
     n = pts.shape[0]
     if n <= 1:
         return 0.0
@@ -78,6 +84,7 @@ def auto_threshold(
     return p
 
 
+@torch.no_grad()
 def enclosing_radius(
     points,
     subsample: int | None = None,
@@ -102,7 +109,7 @@ def enclosing_radius(
     float
         Enclosing radius (Euclidean distance).
     """
-    pts = _to_tensor(points)
+    pts = _as_points(points)
     n = pts.shape[0]
     if n <= 1:
         return 0.0
@@ -120,14 +127,9 @@ def enclosing_radius(
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _to_tensor(points) -> Tensor:
-    """Convert numpy or tensor input to float32 tensor."""
-    if isinstance(points, np.ndarray):
-        t = torch.from_numpy(points).float()
-        if torch.cuda.is_available():
-            t = t.cuda()
-        return t
-    return points.float()
+def _tile_distances(x: Tensor, y: Tensor) -> Tensor:
+    # The matrix-product identity loses small distances at large offsets.
+    return torch.cdist(x, y, compute_mode="donot_use_mm_for_euclid_dist")
 
 
 def _tiled_knn(pts: Tensor, k: int, tile: int = 4096) -> Tensor:
@@ -146,20 +148,16 @@ def _tiled_knn(pts: Tensor, k: int, tile: int = 4096) -> Tensor:
     for i_start in range(0, n, tile):
         i_end = min(i_start + tile, n)
         qi = pts[i_start:i_end]  # (qi_size, d)
-        qi_size = i_end - i_start
 
         for j_start in range(0, n, tile):
             j_end = min(j_start + tile, n)
             tj = pts[j_start:j_end]  # (tj_size, d)
 
-            dist = torch.cdist(qi, tj)  # (qi_size, tj_size)
+            dist = _tile_distances(qi, tj)
 
-            # Mask self-distances (only when tiles overlap)
-            if i_start < j_end and j_start < i_end:
-                overlap_i_lo = max(i_start, j_start)
-                overlap_i_hi = min(i_end, j_end)
-                for idx in range(overlap_i_lo, overlap_i_hi):
-                    dist[idx - i_start, idx - j_start] = float('inf')
+            # Query and target tiles use the same partition.
+            if i_start == j_start:
+                dist.fill_diagonal_(float('inf'))
 
             # Take top-k from this tile, then merge with running top-k.
             # topk on (tile, tile) → (tile, k) is a partial sort,
@@ -191,7 +189,7 @@ def _tiled_enclosing_radius(pts: Tensor, tile: int = 4096) -> float:
         # Tile the query dimension too for very large n
         for i_start in range(0, n, tile):
             i_end = min(i_start + tile, n)
-            dist = torch.cdist(pts[i_start:i_end], chunk)  # (i_tile, j_tile)
+            dist = _tile_distances(pts[i_start:i_end], chunk)  # (i_tile, j_tile)
             tile_max, _ = dist.max(dim=1)
             max_dists[i_start:i_end] = torch.maximum(
                 max_dists[i_start:i_end], tile_max,
