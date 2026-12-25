@@ -365,7 +365,7 @@ For large-scale manifold data where global topology matters, use the **Flood com
 #### Hard Constraints
 
 1. **H2 vertex limit**: $n < 65{,}536$ (16-bit packing in int64 keys). Does not apply to H0/H1.
-2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to Triton, CPU Numba and the Numba fallback for degrees above 4,096. The CUDA link scanner and giotto-ph follow separate paths.
+2. Native H1 triangle enumeration checks its internal `max_triangles` limit (10,000,000 by default) before allocating the output arrays. This applies to Triton, CPU `auto` diagrams and the Numba fallback for degrees above 4,096. The explicit CPU reducer, including simplex-pair queries, has no triangle limit and is bounded by host memory. The CUDA link scanner and giotto-ph follow separate paths.
 3. CSR adjacency uses signed int32 offsets and requires $2E \leq 2^{31}-1$. Available memory can impose a tighter limit.
 
 ## 7. Historical roofline analysis (A100-80GB, automatic backend)

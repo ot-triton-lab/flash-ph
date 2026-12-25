@@ -61,10 +61,10 @@ _MIN_GIOTTO_EST_MS = 200.0
 _CHUNK_SIZE = 100
 
 
-def _ranked_triangles(filt: RipsFiltration):
+def _ranked_triangles(filt: RipsFiltration, **limits):
     v0, v1, v2, max_ranks = triangle_enumerate(
         filt.edge_i, filt.edge_j, filt.vert_adj_ptr, filt.vert_adj_idx,
-        filt.vert_adj_rank, filt.edge_i.numel(),
+        filt.vert_adj_rank, filt.edge_i.numel(), **limits,
     )
     vertices = (v0, v1, v2)
     a, b, c = (v.long() for v in vertices)
@@ -531,8 +531,12 @@ def rips_h1_gpu_native(
 
     # Reuse the count pass on CUDA and in the high-degree Numba path.
     # A collapsed graph cannot supply identities on the original complex.
+    # The explicit CPU reducer has no fallback, so host memory is its only bound.
+    limits = {}
+    if backend == 'gpu' and edge_i.device.type == 'cpu':
+        limits['max_triangles'] = torch.iinfo(torch.int64).max
     try:
-        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(filt)
+        triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(filt, **limits)
     except TriangleLimitExceeded:
         if backend != 'auto':
             raise
