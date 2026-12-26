@@ -59,7 +59,7 @@ def _critical_simplices(D: Tensor, cutoff: float):
     ranks and its value, in filtration order.
     """
     from flash_ph.kernels.cech import (
-        needed_triangles, pair_witnesses, triangle_candidates,
+        PEAK, needed_triangles, pair_witnesses, triangle_candidates,
     )
 
     n, device = len(D), D.device
@@ -73,8 +73,7 @@ def _critical_simplices(D: Tensor, cutoff: float):
     rank = torch.full((n, n), E, dtype=torch.int32, device=device)
     rank[i, j] = rank[j, i] = torch.arange(E, dtype=torch.int32, device=device)
 
-    # Scaling keeps the float32 pass clear of overflow and underflow.
-    single = (D / D.max().clamp_min(torch.finfo(torch.float64).tiny)).float()
+    single = (D / D.max().clamp_min(torch.finfo(torch.float64).tiny) * PEAK).float()
     inner = pair_witnesses(single)[i, j]
     longest = inner >= -1
     inner = torch.where(longest, inner, -2 - inner)
