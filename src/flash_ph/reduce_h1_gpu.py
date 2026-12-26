@@ -451,7 +451,7 @@ def rips_h1_gpu_native(
     T = tri_max_rank.numel()
 
     # Edge filtration values
-    edge_filt = torch.sqrt(filt.edge_dist_sq)
+    edge_filt = filt.edge_dist
 
     # MST mask (skip these edges — they're paired in H0)
     mst_mask = torch.zeros(E, dtype=torch.bool, device=device)

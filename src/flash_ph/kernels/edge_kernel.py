@@ -1,8 +1,13 @@
 """Triton Rips edge enumeration kernels.
 
+Tiles are summed in float32 and repeated in float64 only if a pair is too close
+to the cutoff to decide. Lengths of the resulting edges come from float64 sums.
+
 Count and emit edges in bounded slabs of the upper-triangular tile grid.
 """
 from __future__ import annotations
+
+import math
 
 import torch
 from torch import Tensor
@@ -30,8 +35,8 @@ def _tile_slabs(n_blocks, capacity):
 
 @triton.jit
 def _edge_tile(
-    pts_ptr, threshold_sq, n, stride_pn, stride_pd, I, J,
-    B: tl.constexpr, D: tl.constexpr,
+    pts_ptr, n, stride_pn, stride_pd, I, J,
+    B: tl.constexpr, D: tl.constexpr, DTYPE: tl.constexpr,
 ):
     src_base = I * B
     tgt_base = J * B
@@ -42,23 +47,20 @@ def _edge_tile(
 
     # B×B squared distances, dimension by dimension
     # Use range(D) — NOT tl.static_range(D) — to avoid JIT bloat at large D
-    dist_sq = tl.zeros([B, B], dtype=tl.float32)
+    dist_sq = tl.zeros([B, B], dtype=DTYPE)
     for d_idx in range(D):
         x_d = tl.load(
             pts_ptr + src_global.to(tl.int64) * stride_pn + d_idx * stride_pd,
             mask=src_global < n, other=0.0,
-        ).to(tl.float32)
+        ).to(DTYPE)
         y_d = tl.load(
             pts_ptr + tgt_global.to(tl.int64) * stride_pn + d_idx * stride_pd,
             mask=tgt_global < n, other=0.0,
-        ).to(tl.float32)
+        ).to(DTYPE)
         diff = x_d[:, None] - y_d[None, :]
         dist_sq += diff * diff
 
-    # Valid mask: within threshold AND within n
-    valid = (dist_sq < threshold_sq)
-    valid = valid & (src_global[:, None] < n)
-    valid = valid & (tgt_global[None, :] < n)
+    valid = (src_global[:, None] < n) & (tgt_global[None, :] < n)
 
     # Diagonal blocks: upper triangle only (src < tgt)
     is_diag = (I == J)
@@ -69,9 +71,27 @@ def _edge_tile(
 
 
 @triton.jit
-def _direct_edge_count_kernel(
-    pts_ptr, counts_ptr, threshold_sq, n, stride_pn, stride_pd, row, col,
+def _tile_edges(
+    pts_ptr, cutoff_ptr, below, above, n, stride_pn, stride_pd, I, J,
     B: tl.constexpr, D: tl.constexpr,
+):
+    src, tgt, pairs, dist_sq = _edge_tile(
+        pts_ptr, n, stride_pn, stride_pd, I, J, B, D, tl.float32,
+    )
+    valid = pairs & (dist_sq <= below)
+    unclear = pairs & (dist_sq > below) & (dist_sq <= above)
+    if tl.sum(unclear.to(tl.int32)) > 0:
+        src64, tgt64, pairs64, exact_sq = _edge_tile(
+            pts_ptr, n, stride_pn, stride_pd, I, J, B, D, tl.float64,
+        )
+        valid = pairs & (tl.sqrt(exact_sq) < tl.load(cutoff_ptr))
+    return src, tgt, valid
+
+
+@triton.jit
+def _direct_edge_count_kernel(
+    pts_ptr, counts_ptr, cutoff_ptr, below, above, n, stride_pn, stride_pd,
+    row, col, B: tl.constexpr, D: tl.constexpr,
 ):
     I = row + tl.program_id(1)
     J = col + tl.program_id(0)
@@ -80,16 +100,16 @@ def _direct_edge_count_kernel(
         tl.store(counts_ptr + tile, 0)
         return
 
-    _, _, valid, _ = _edge_tile(
-        pts_ptr, threshold_sq, n, stride_pn, stride_pd, I, J, B, D,
+    src, tgt, valid = _tile_edges(
+        pts_ptr, cutoff_ptr, below, above, n, stride_pn, stride_pd, I, J, B, D,
     )
     tl.store(counts_ptr + tile, tl.sum(valid.to(tl.int32)))
 
 
 @triton.jit
 def _direct_edge_emit_kernel(
-    pts_ptr, prefix_ptr, out_i_ptr, out_j_ptr, out_dsq_ptr,
-    threshold_sq, n, stride_pn, stride_pd, row, col,
+    pts_ptr, prefix_ptr, out_i_ptr, out_j_ptr,
+    cutoff_ptr, below, above, n, stride_pn, stride_pd, row, col,
     B: tl.constexpr, D: tl.constexpr,
 ):
     tile = tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)
@@ -99,12 +119,11 @@ def _direct_edge_emit_kernel(
 
     I = row + tl.program_id(1)
     J = col + tl.program_id(0)
-    src_global, tgt_global, valid, dist_sq = _edge_tile(
-        pts_ptr, threshold_sq, n, stride_pn, stride_pd, I, J, B, D,
+    src_global, tgt_global, valid = _tile_edges(
+        pts_ptr, cutoff_ptr, below, above, n, stride_pn, stride_pd, I, J, B, D,
     )
     # Flatten B×B → B² for stream compaction
     flat_valid = tl.reshape(valid, [B * B]).to(tl.int32)
-    flat_dist_sq = tl.reshape(dist_sq, [B * B])
     flat_src = tl.reshape(
         tl.broadcast_to(src_global[:, None], [B, B]), [B * B]
     )
@@ -118,13 +137,38 @@ def _direct_edge_emit_kernel(
 
     tl.store(out_i_ptr + write_idx, flat_src, mask=bool_mask)
     tl.store(out_j_ptr + write_idx, flat_tgt, mask=bool_mask)
-    tl.store(out_dsq_ptr + write_idx, flat_dist_sq, mask=bool_mask)
+
+
+def _lengths(pts: Tensor, i: Tensor, j: Tensor) -> Tensor:
+    """Float64 edge lengths, rounded once to float32."""
+    out = torch.empty(i.numel(), dtype=torch.float32, device=pts.device)
+    size = 1 << 24
+    for part, a, b in zip(out.split(size), i.split(size), j.split(size)):
+        squared = torch.zeros(a.numel(), dtype=torch.float64, device=pts.device)
+        for x in pts.unbind(1):
+            delta = x[a].double() - x[b]
+            squared.addcmul_(delta, delta)
+        part.copy_(squared.sqrt_())
+    return out
+
+
+def _screen(cutoff: float, d: int) -> tuple[float, float]:
+    """Float32 squares <= the first bound are edges, > the second are not."""
+    if cutoff == math.inf:
+        return math.inf, math.inf
+    squared = cutoff * cutoff
+    # Twice the bound (d + 2) * 2**-24 on the relative error of the sum.
+    margin = (d + 4) * 2.0 ** -23
+    # Outside this range squares may overflow or lose bits to underflow.
+    if not 1e-25 < squared < 1e37 or margin > 0.25:
+        return -1.0, math.inf
+    return squared * (1 - margin), squared * (1 + margin)
 
 
 def direct_edge_enumerate(
     pts: Tensor,
     n: int,
-    threshold_sq: float,
+    max_edge_length: float,
     B: int = 32,
     *, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -140,8 +184,8 @@ def direct_edge_enumerate(
         Point cloud coordinates, contiguous. Unsorted (original order).
     n : int
         Number of points.
-    threshold_sq : float
-        Squared max_edge_length for filtering.
+    max_edge_length : float
+        Strict upper bound on the length, compared in float64.
     B : int
         Tile size (default 32).
     max_edges : int, optional
@@ -151,7 +195,7 @@ def direct_edge_enumerate(
     -------
     out_i : (E,) int32 — source indices in original order, i < j
     out_j : (E,) int32 — target indices in original order, i < j
-    out_dsq : (E,) float32 — squared distances
+    out_dist : (E,) float32 — edge lengths
     """
     device = pts.device
     _empty = lambda dt: torch.empty(0, dtype=dt, device=device)
@@ -165,12 +209,15 @@ def direct_edge_enumerate(
     _, D = pts.shape
     n_blocks = (n + B - 1) // B
 
+    # Triton passes most Python floats as float32, so the cutoff goes by pointer.
+    cutoff = torch.tensor([max_edge_length], dtype=torch.float64, device=device)
+    below, above = _screen(max_edge_length, D)
     capacity = min(n_blocks ** 2, _MAX_TILES, torch.iinfo(torch.int32).max // (B * B))
     counts = torch.empty(capacity + 1, dtype=torch.int32, device=device)
 
     def count(row, col, grid):
         _direct_edge_count_kernel[grid](
-            pts, counts[1:], threshold_sq, n,
+            pts, counts[1:], cutoff, below, above, n,
             pts.stride(0), pts.stride(1), row, col,
             B=B, D=D,
         )
@@ -193,7 +240,6 @@ def direct_edge_enumerate(
 
     out_i = torch.empty(total_E, dtype=torch.int32, device=device)
     out_j = torch.empty(total_E, dtype=torch.int32, device=device)
-    out_dsq = torch.empty(total_E, dtype=torch.float32, device=device)
 
     # After the adjacency check even global edge offsets fit int32.
     # counts[0] carries the number of edges emitted by all previous slabs.
@@ -205,10 +251,10 @@ def direct_edge_enumerate(
         size = grid[0] * grid[1]
         torch.cumsum(counts[:size + 1], 0, dtype=torch.int32, out=prefix[:size + 1])
         _direct_edge_emit_kernel[grid](
-            pts, prefix, out_i, out_j, out_dsq,
-            threshold_sq, n, pts.stride(0), pts.stride(1), row, col,
+            pts, prefix, out_i, out_j,
+            cutoff, below, above, n, pts.stride(0), pts.stride(1), row, col,
             B=B, D=D,
         )
         counts[0].copy_(prefix[size])
 
-    return out_i, out_j, out_dsq
+    return out_i, out_j, _lengths(pts, out_i, out_j)

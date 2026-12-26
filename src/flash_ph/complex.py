@@ -8,6 +8,7 @@ from flash_ph.persistence import (
     rips_persistence_pairs,
 )
 from flash_ph.decomposition import RipsDecomposition, rips_decomposition
+from flash_ph.rips import _validate_cutoff
 
 
 class RipsComplex:
@@ -29,8 +30,8 @@ class RipsComplex:
     """
 
     def __init__(self, points, max_edge_length: float):
-        self._points = _prepare_rips_points(points, max_edge_length, max_dim=0)
-        self._max_edge_length = max_edge_length
+        self._points = _prepare_rips_points(points, max_dim=0)
+        self._max_edge_length = _validate_cutoff(max_edge_length)
         self._diagrams = None
 
     def compute_persistence(self, max_dim: int = 1, homology_coeff_field: int = 2,

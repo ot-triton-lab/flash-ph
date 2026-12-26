@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from flash_ph.persistence import SimplexPairs, _prepare_rips_points
-from flash_ph.rips import RipsFiltration, rips_filtration
+from flash_ph.rips import RipsFiltration, _validate_cutoff, rips_filtration
 
 if TYPE_CHECKING:
     from scipy.sparse import csc_matrix
@@ -153,7 +153,8 @@ def rips_decomposition(
     For simplex identities alone use rips_persistence_pairs or
     rips_apparent_pairs, which allocate no basis matrix.
     """
-    points = _prepare_rips_points(points, max_edge_length, max_dim)
+    max_edge_length = _validate_cutoff(max_edge_length)
+    points = _prepare_rips_points(points, max_dim)
     max_simplices, max_nnz = index(max_simplices), index(max_nnz)
     if min(max_simplices, max_nnz) < 0:
         raise ValueError("max_simplices and max_nnz must be non-negative")
@@ -171,17 +172,17 @@ def rips_decomposition(
         with torch.cuda.device(points.device):
             return decompose(filt, max_dim, max_simplices, max_nnz)
 
-    squared = filt.edge_dist_sq.tolist()
+    length = filt.edge_dist.tolist()
     entries = [(0.0, (i,)) for i in range(filt.n)]
     for rank, simplex in _cliques(filt, max_dim):
         if len(entries) >= max_simplices:
             raise MemoryError("Rips skeleton exceeds max_simplices")
-        entries.append((squared[rank], simplex))
+        entries.append((length[rank], simplex))
     # Stable sort interleaves dimensions by value, preserving the native
     # order within each dimension. Internal cohomology offsets are local.
     entries.sort(key=lambda item: (item[0], len(item[1])))
     simplices = tuple(s for _, s in entries)
-    values = np.sqrt(np.asarray([d for d, _ in entries], dtype=np.float32))
+    values = np.asarray([d for d, _ in entries], dtype=np.float32)
     del entries
     ids = {s: i for i, s in enumerate(simplices)}
 
