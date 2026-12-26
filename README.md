@@ -100,7 +100,7 @@ value of `None` means an essential birth. A missing key means the simplex
 is absent from that table. The conversion copies data to the CPU.
 
 Vertices use input order. Edges use the stable
-`(float32 squared distance, low 32 bits of colex)` order. Triangles and
+`(float32 length, low 32 bits of colex)` order. Triangles and
 tetrahedra use `(maximum edge rank, colex)`. Ties affect simplex identities.
 An apparent pair joins a simplex to its earliest cofacet when that simplex
 is the cofacet's latest facet. Equal endpoints alone do not imply this.
@@ -184,7 +184,7 @@ results to the host. Both paths return CPU SciPy CSC matrices `D`, `R`, `V` with
 two. `V` is unit upper triangular. Each nonempty column of `R` has a distinct
 last nonzero row. For column `j` with last row `i`, the pair is
 `(dec.simplices[i], dec.simplices[j])`. `dec.filtration` gives the diameters
-in the same order. Simplices are interleaved by squared diameter, then
+in the same order. Simplices are interleaved by diameter, then
 dimension, then the within-dimension order above.
 
 All columns through dimension `max_dim + 1` are included. Zero columns in
@@ -197,13 +197,13 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 ## Scope and Guarantees
 
 - **Exact** Vietoris-Rips persistent homology over Z/2Z.
-- **Euclidean metric** (squared internally, sqrt at output).
+- **Euclidean metric** from float32 coordinates. Squared differences are summed in float64 and each length is rounded once to float32. It does not depend on the device or coordinate order, except for sums within float64 rounding error of a float32 rounding boundary.
 - `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`) and requires n < 65536.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
 - **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
 - **Autograd** is disabled for persistence queries. Tensors with `requires_grad=True` are accepted and the returned diagrams are detached.
-- **Cutoffs** accept nonnegative values, including positive infinity. The threshold helpers use direct differences within each distance tile to reduce cancellation at large coordinate offsets.
+- **Cutoffs** accept nonnegative values, including positive infinity, and are compared with lengths in float64. A length just below the cutoff can equal it after rounding to float32. Lengths beyond the float32 range raise `OverflowError`. The threshold helpers use direct differences within each distance tile to reduce cancellation at large coordinate offsets.
 - **GPU (CUDA) required** for speed. CPU fallback is available but not the target use case.
 
 ## Choosing `max_edge_length`

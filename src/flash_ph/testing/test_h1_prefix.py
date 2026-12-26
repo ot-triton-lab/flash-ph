@@ -44,8 +44,8 @@ def test_last_edge_and_prefix_graph(kind, cutoff):
         neighbours = (rank[v] < size).nonzero().flatten()
         assert torch.equal(prefix.vert_adj_idx[row].long(), neighbours)
         assert torch.equal(prefix.vert_adj_rank[row].long(), rank[v, neighbours])
-        assert torch.equal(prefix.vert_adj_dist_sq[row],
-                           f.edge_dist_sq[rank[v, neighbours]])
+        assert torch.equal(prefix.vert_adj_dist[row],
+                           f.edge_dist[rank[v, neighbours]])
 
 
 @cuda

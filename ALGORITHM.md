@@ -62,7 +62,7 @@ The automatic CUDA diagram pipeline runs edge enumeration, forest construction a
                                    │
                     ┌──────────────▼──────────────────┐
          Stage 1    │   Triton Edge Kernel             │  O((n/B)²) tiles
-                    │   threshold: dist² < ε²          │  sparse output
+                    │   threshold: dist < ε            │  sparse output
                     │   → E edges, CSR adjacency       │
                     └──────────────┬──────────────────┘
                                    │
@@ -84,8 +84,11 @@ The automatic CUDA diagram pipeline runs edge enumeration, forest construction a
 
 ### Stage 1: GPU Edge Enumeration
 
-Triton computes squared Euclidean distances in $32 \times 32$ tiles.
-Only entries with $i < j$ and $d(x_i,x_j)^2 < \varepsilon^2$ qualify.
+Triton computes Euclidean distances in $32 \times 32$ tiles.
+Only entries with $i < j$ and $d(x_i,x_j) < \varepsilon$ qualify. The kernels
+sum squares in float32 and repeat a tile in float64 only if a pair lies within
+the rounding error of the cutoff. The lengths of the emitted edges are then
+computed in float64.
 The kernel visits the upper triangle in row-major slabs of at most
 $2^{20}$ tiles. A slab can cover several rows or part of one wide row.
 
@@ -502,20 +505,27 @@ Use `python -m flash_ph.bench.bench_gpu_pairs` to measure end-to-end CUDA query 
 
 ## 8. Numerical Considerations
 
-### Float32 Throughout
+### Precision
 
 flash-ph converts input coordinates to `float32`. Edge enumeration and
 the threshold helpers use direct coordinate differences to avoid losing
 small distances through cancellation at large offsets. Coordinates that
 round to the same float32 value during conversion remain indistinguishable.
 
-- Edge distances are `sqrt(float32)` — precision to ~7 decimal digits
-- A stable sort resolves equal squared distances using the packed edge key.
-- Floating-point rounding near a threshold can affect edge inclusion.
+- Squared differences are summed in float64. The length is compared with the
+  cutoff in float64, then rounded once to float32. That value orders the edges,
+  goes to every reducer and is the reported endpoint.
+- Rounding is monotone, so the diagram is that of the float64 lengths with
+  rounded endpoints. Bars whose endpoints then agree have zero length.
+- Equal lengths stay equal if their squared sums are exact in float64, for
+  example for integer coordinates below $2^{24}$ in moderate dimension. Other
+  sums carry a relative error of about $d \cdot 2^{-53}$, which can matter for
+  exact ties and at the cutoff.
+- A stable sort resolves equal lengths using the packed edge key.
 
 ### Simplex ordering and matrix export
 
-The native queries order edges by squared distance and the low 32 bits
+The native queries order edges by length and the low 32 bits
 of colex, using a stable sort. Higher simplices of the same dimension
 are ordered by maximum edge rank, then colex. For each last edge uv,
 earlier common neighbours w in increasing order generate all triangles
@@ -620,7 +630,7 @@ This avoids multiplying two potentially 46-bit row keys and keeps
 the supports in insertion order. Sparse fill and scans over candidate
 cofacets can still be large.
 
-Matrix export interleaves dimensions by squared diameter, then dimension.
+Matrix export interleaves dimensions by diameter, then dimension.
 It retains every column through dimension max_dim + 1 and disables pruning.
 Every column addition to R also applies to V, which starts at the identity.
 This preserves R = DV over F2. CPU and CUDA may choose different valid

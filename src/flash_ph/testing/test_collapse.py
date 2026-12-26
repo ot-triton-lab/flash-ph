@@ -9,13 +9,13 @@ from flash_ph.rips import rips_filtration
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def _diagrams(n, i, j, d2):
+def _diagrams(n, i, j, length):
     """Reduce the given graph as it is, without another collapse."""
     from gph import ripser_parallel
     from scipy.sparse import coo_matrix
 
     v = np.arange(n)
-    values = np.r_[d2.sqrt().cpu().numpy(), np.zeros(n, np.float32)]
+    values = np.r_[length.cpu().numpy(), np.zeros(n, np.float32)]
     graph = coo_matrix((values, (np.r_[i.cpu().numpy(), v], np.r_[j.cpu().numpy(), v])),
                        shape=(n, n))
     result = ripser_parallel(graph, maxdim=2, metric="precomputed",
@@ -43,10 +43,10 @@ def test_collapse_preserves_diagrams(kind, rounds):
         x = _points(kind, n, d, seed)
         cutoff = float(torch.pdist(x).quantile(0.6)) + 1e-3
         f = rips_filtration(x.cuda(), cutoff)
-        i, j, d2 = collapse_edges(f, rounds=rounds, min_block=1)
+        i, j, length = collapse_edges(f, rounds=rounds, min_block=1)
         removed += len(f.edge_i) - len(i)
-        expected = _diagrams(n, f.edge_i, f.edge_j, f.edge_dist_sq)
-        for a, b in zip(expected, _diagrams(n, i, j, d2)):
+        expected = _diagrams(n, f.edge_i, f.edge_j, f.edge_dist)
+        for a, b in zip(expected, _diagrams(n, i, j, length)):
             np.testing.assert_array_equal(a, b)
     # In a single block no edge can support another, so nothing collapses.
     assert (removed > 0) == (rounds > 1)
@@ -70,10 +70,10 @@ def test_tied_cliques_collapse_in_the_second_pass():
     x = torch.arange(8.).repeat_interleave(24)[:, None] * torch.tensor([[1., 0.]])
     f = rips_filtration(x.cuda(), 0.5)
     E = len(f.edge_i)
-    i, j, d2 = collapse_edges(f, rounds=8, min_block=1)
+    i, j, length = collapse_edges(f, rounds=8, min_block=1)
     assert len(i) < E // 2
-    for a, b in zip(_diagrams(len(x), f.edge_i, f.edge_j, f.edge_dist_sq),
-                    _diagrams(len(x), i, j, d2)):
+    for a, b in zip(_diagrams(len(x), f.edge_i, f.edge_j, f.edge_dist),
+                    _diagrams(len(x), i, j, length)):
         np.testing.assert_array_equal(a, b)
 
 

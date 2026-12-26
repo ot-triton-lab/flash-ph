@@ -29,28 +29,28 @@ def test_tile_order_and_bounds(capacity):
     assert actual == [(i, j) for i in range(blocks) for j in range(i, blocks)]
 
 
-@pytest.mark.parametrize("capacity,threshold_sq", [
-    (2, 25.0),              # split a row, exclude exact ties
+@pytest.mark.parametrize("capacity,cutoff", [
+    (2, 5.0),               # split a row, exclude exact ties
     (10, float("inf")),     # multiple rows per slab, all edges
     (10, 1.0),              # duplicates and empty tiles
-    (25, 25.0),             # a single slab, reuse counts
+    (25, 5.0),              # a single slab, reuse counts
     (2, 0.0),               # no output
 ])
-def test_slab_edges(device, monkeypatch, capacity, threshold_sq):
+def test_slab_edges(device, monkeypatch, capacity, cutoff):
     monkeypatch.setattr(edges, "_MAX_TILES", capacity)
     n, block = 133, 32
     points = torch.arange(n, dtype=torch.float32)[:, None]
     points[-1] = points[1]
     # Independent enumeration ordered by tile, then row within each tile.
     i, j = torch.triu_indices(n, n, offset=1)
-    d2 = (points[i] - points[j]).square().sum(1)
-    take = d2 < threshold_sq
-    i, j, d2 = i[take], j[take], d2[take]
+    dist = (points[i] - points[j]).abs()[:, 0]
+    take = dist < cutoff
+    i, j, dist = i[take], j[take], dist[take]
     order = ((i // block) * n + j // block).argsort(stable=True)
-    expected = i[order].int(), j[order].int(), d2[order]
+    expected = i[order].int(), j[order].int(), dist[order]
 
     actual = edges.direct_edge_enumerate(
-        points.to(device), n, threshold_sq, block, max_edges=len(i),
+        points.to(device), n, cutoff, block, max_edges=len(i),
     )
     for got, want in zip(actual, expected):
         assert got.device == device
@@ -72,7 +72,7 @@ def test_total_count_uses_int64(monkeypatch):
         def __getitem__(self, grid):
             width, height = grid
 
-            def count(pts, counts, threshold, n, sn, sd, row, col, B, D):
+            def count(pts, counts, cutoff, below, above, n, sn, sd, row, col, B, D):
                 assert row == col
                 tiles = counts[:width * height].view(height, width)
                 tiles.fill_(B * B).triu_(1)

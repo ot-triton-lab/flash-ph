@@ -29,19 +29,19 @@ def decompose(filt, max_dim, max_simplices, max_nnz):
     device = filt.edge_i.device
     keys = [torch.arange(filt.n, device=device),
             torch.arange(len(filt.edge_i), device=device)]
-    sizes = [filt.edge_dist_sq.new_zeros(filt.n), filt.edge_dist_sq]
+    sizes = [filt.edge_dist.new_zeros(filt.n), filt.edge_dist]
     n = filt.n + len(filt.edge_i)
     if n > cap:
         raise MemoryError("Rips skeleton exceeds max_simplices or index capacity")
     if max_dim >= 1:
         ptr, b.tri = Links(filt).materialize(cap - n)
         keys.append(b.tri)
-        sizes.append(filt.edge_dist_sq[b.tri >> 32])
+        sizes.append(filt.edge_dist[b.tri >> 32])
         n += len(b.tri)
     if max_dim == 2:
         _, tet = Links(filt, ptr, b.tri).materialize(cap - n)
         keys.append(tet)
-        sizes.append(filt.edge_dist_sq[b.tri[tet >> 32] >> 32])
+        sizes.append(filt.edge_dist[b.tri[tet >> 32] >> 32])
         n += len(tet)
 
     # D has dimension + 1 facets per non-vertex. V includes its diagonal.
@@ -63,6 +63,6 @@ def decompose(filt, max_dim, max_simplices, max_nnz):
     reduced, basis = reduce_with_basis(boundary, n, max_nnz)
     simplices = tuple(tuple(v for v in row if v >= 0) for row in vertices.tolist())
     return RipsDecomposition(
-        simplices, values.sqrt().cpu().numpy(),
+        simplices, values.cpu().numpy(),
         _csc(boundary, n), _csc(reduced, n), _csc(basis, n),
     )

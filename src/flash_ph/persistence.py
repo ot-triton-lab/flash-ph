@@ -77,10 +77,10 @@ def _filtration_prefix(filt, size):
     kept = torch.nn.functional.pad(keep.cumsum(0, dtype=torch.int32), (1, 0))
     return filt._replace(
         edge_i=filt.edge_i[:size], edge_j=filt.edge_j[:size],
-        edge_dist_sq=filt.edge_dist_sq[:size],
+        edge_dist=filt.edge_dist[:size],
         vert_adj_ptr=kept[filt.vert_adj_ptr.long()],
         vert_adj_idx=filt.vert_adj_idx[keep], vert_adj_rank=filt.vert_adj_rank[keep],
-        vert_adj_dist_sq=filt.vert_adj_dist_sq[keep],
+        vert_adj_dist=filt.vert_adj_dist[keep],
     )
 
 
@@ -105,7 +105,7 @@ def _rips_h1_auto(filt, n, mst_idx, max_edge_length, device):
             break
         # Include every edge tied with the last one.
         size = int(torch.searchsorted(
-            filt.edge_dist_sq, filt.edge_dist_sq[size - 1], right=True))
+            filt.edge_dist, filt.edge_dist[size - 1], right=True))
         if size == E:
             break
         h1, = _rips_h1h2_giotto(
@@ -138,7 +138,7 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
                 filt, n, mst_idx, max_edge_length, device,
                 fallback=lambda: higher(filt, 1, mst_idx, intervals=True)[0],
             )]
-    edge_i, edge_j, dist_sq = filt.edge_i, filt.edge_j, filt.edge_dist_sq
+    edge_i, edge_j, dist = filt.edge_i, filt.edge_j, filt.edge_dist
     collapsed = False
     if edge_i.is_cuda:
         from flash_ph.kernels.collapse import POOR_COLLAPSE, collapse_edges
@@ -146,7 +146,7 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
         with torch.cuda.device(edge_i.device):
             result = collapse_edges(filt)
         if result is not None:
-            edge_i, edge_j, dist_sq = result
+            edge_i, edge_j, dist = result
             collapsed = True
             poor = edge_i.numel() > POOR_COLLAPSE * filt.edge_i.numel()
             if mst_idx is not None and max_dim == 1 and poor:
@@ -160,13 +160,13 @@ def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device, mst_idx=None):
                         )[0],
                     )]
     return _giotto_diagrams(
-        edge_i, edge_j, dist_sq, n, max_dim, max_edge_length, device,
+        edge_i, edge_j, dist, n, max_dim, max_edge_length, device,
         collapse=not collapsed,
     )
 
 
 def _giotto_diagrams(
-    edge_i, edge_j, dist_sq, n, max_dim, max_edge_length, device, *, collapse,
+    edge_i, edge_j, dist, n, max_dim, max_edge_length, device, *, collapse,
 ):
     from gph import ripser_parallel
     import scipy.sparse
@@ -181,7 +181,7 @@ def _giotto_diagrams(
     # COO upper-triangle sparse distance matrix
     row = edge_i.cpu().numpy().astype(np.int64)
     col = edge_j.cpu().numpy().astype(np.int64)
-    dist = torch.sqrt(dist_sq).cpu().numpy().astype(np.float32)
+    dist = dist.cpu().numpy()
 
     # Zero diagonal (vertex birth = 0)
     diag = np.arange(n, dtype=np.int64)
@@ -190,8 +190,10 @@ def _giotto_diagrams(
     dist = np.concatenate([dist, np.zeros(n, dtype=np.float32)])
 
     dm = scipy.sparse.coo_matrix((dist, (row, col)), shape=(n, n))
+    # Every edge is already below the cutoff. Rounding the cutoff like the
+    # lengths keeps those that round up past it.
     result = ripser_parallel(
-        dm, maxdim=max_dim, thresh=max_edge_length,
+        dm, maxdim=max_dim, thresh=torch.tensor(max_edge_length).item(),
         metric="precomputed", collapse_edges=collapse, n_threads=1,
     )
 
@@ -210,8 +212,7 @@ def _giotto_diagrams(
 # Public API
 # ---------------------------------------------------------------------------
 
-def _prepare_rips_points(points, max_edge_length, max_dim):
-    _validate_cutoff(max_edge_length)
+def _prepare_rips_points(points, max_dim):
     points = _as_points(points)
     if max_dim not in (0, 1, 2):
         raise ValueError(f"max_dim must be 0, 1, or 2, got {max_dim}")
@@ -272,13 +273,15 @@ def rips_persistence(
     -----
     - Diagrams are computed without autograd, including for gradient-tracked inputs.
     - Coefficients: Z/2Z
-    - Metric: Euclidean (squared internally, sqrt at output)
+    - Metric: Euclidean, computed in float64 from float32 coordinates and
+      rounded once to float32
     - Filtration: strict ``< max_edge_length``
     - Output: ``(birth, death)`` float32, ``inf`` for essential features
     """
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
-    points = _prepare_rips_points(points, max_edge_length, max_dim)
+    max_edge_length = _validate_cutoff(max_edge_length)
+    points = _prepare_rips_points(points, max_dim)
     device = points.device
     n = points.shape[0]
 
@@ -307,9 +310,9 @@ def rips_persistence(
     # Build H0 diagram
     h0_parts = []
 
-    # Finite bars: (0, sqrt(dist_sq)) for each MST edge, sorted
+    # Finite bars: (0, length) for each MST edge, sorted
     if mst_idx.numel() > 0:
-        mst_deaths = torch.sqrt(filt.edge_dist_sq[mst_idx]).sort().values
+        mst_deaths = filt.edge_dist[mst_idx].sort().values
         finite_h0 = torch.stack([
             torch.zeros_like(mst_deaths),
             mst_deaths,
@@ -347,7 +350,8 @@ def rips_persistence(
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:
-    points = _prepare_rips_points(points, max_edge_length, max_dim)
+    max_edge_length = _validate_cutoff(max_edge_length)
+    points = _prepare_rips_points(points, max_dim)
     return rips_filtration(points, max_edge_length)
 
 
@@ -359,7 +363,7 @@ def rips_persistence_pairs(
 
     CUDA uses implicit apparent pivots and batched sparse reduction.
     The CPU path streams tetrahedra for H2. Rows follow birth rank
-    within each dimension. Vertices have input row order. Edges use the filtration's stable (squared distance,
+    within each dimension. Vertices have input row order. Edges use the filtration's stable (length,
     low 32 bits of colex) sort. Triangles use (max edge rank, colex).
     See SimplexPairs for the essential-birth convention.
     """

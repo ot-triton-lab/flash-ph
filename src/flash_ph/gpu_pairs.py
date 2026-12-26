@@ -92,12 +92,12 @@ class Boundaries:
         return SimplexPairs(birth, death)
 
 
-def _edge_intervals(d2, birth_edge, death_edge):
+def _edge_intervals(length, birth_edge, death_edge):
     # All implicit pairs have equal endpoints. No vertex table is needed.
-    birth = d2[birth_edge].sqrt()
+    birth = length[birth_edge]
     death = torch.full_like(birth, float("inf"))
     finite = death_edge >= 0
-    death[finite] = d2[death_edge[finite]].sqrt()
+    death[finite] = length[death_edge[finite]]
     return torch.stack((birth, death), 1)[birth < death]
 
 
@@ -130,7 +130,7 @@ def _solve(b, dim, births, first, batches, boundary, intervals=False):
             birth_edge = b.tri[unknown] >> 32
             finite = death_edge >= 0
             death_edge[finite] = b.tri[death_edge[finite]] >> 32
-        return _edge_intervals(b.filt.edge_dist_sq, birth_edge, death_edge), missing
+        return _edge_intervals(b.filt.edge_dist, birth_edge, death_edge), missing
     rows = torch.where(births)[0]
     deaths = first[rows].long()
     deaths |= rows << 32
@@ -220,7 +220,7 @@ def _stream_intervals(b, links, mst, first):
     deaths = torch.full_like(rows, -1)
     for low, keys in pivots:
         deaths[torch.searchsorted(rows, low)] = keys >> 32
-    return [h1, _edge_intervals(b.filt.edge_dist_sq, rows >> 16, deaths)]
+    return [h1, _edge_intervals(b.filt.edge_dist, rows >> 16, deaths)]
 
 
 def higher(filt, max_dim, mst=None, *, intervals=False):

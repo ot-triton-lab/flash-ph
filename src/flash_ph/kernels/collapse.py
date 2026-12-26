@@ -111,7 +111,7 @@ def _postpone(
 def collapse_edges(
     filt, *, rounds: int = 64, min_block: int = 512,
 ) -> tuple[Tensor, Tensor, Tensor] | None:
-    """Return (edge_i, edge_j, squared values) of a smaller flag filtration.
+    """Return (edge_i, edge_j, lengths) of a smaller flag filtration.
 
     Its persistence diagrams equal those of ``filt``. Smaller blocks find more
     collapses but need more launches. Returns None if a vertex degree exceeds
@@ -124,7 +124,7 @@ def collapse_edges(
     """
     E = filt.edge_i.numel()
     if not E:
-        return filt.edge_i, filt.edge_j, filt.edge_dist_sq
+        return filt.edge_i, filt.edge_j, filt.edge_dist
     degree = int(filt.vert_adj_ptr.diff().max())
     if degree > _MAX_WIDTH:
         return None
@@ -158,4 +158,4 @@ def collapse_edges(
             if edges.numel():
                 launch(edges, edges)
         kept = torch.where(time < _NEVER)[0]
-    return filt.edge_i[kept], filt.edge_j[kept], filt.edge_dist_sq[time[kept].long()]
+    return filt.edge_i[kept], filt.edge_j[kept], filt.edge_dist[time[kept].long()]

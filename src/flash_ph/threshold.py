@@ -129,7 +129,10 @@ def enclosing_radius(
 
 def _tile_distances(x: Tensor, y: Tensor) -> Tensor:
     # The matrix-product identity loses small distances at large offsets.
-    return torch.cdist(x, y, compute_mode="donot_use_mm_for_euclid_dist")
+    # Float64 matches the filtration and keeps extreme scales in range.
+    return torch.cdist(
+        x.double(), y.double(), compute_mode="donot_use_mm_for_euclid_dist",
+    ).float()
 
 
 def _tiled_knn(pts: Tensor, k: int, tile: int = 4096) -> Tensor:
