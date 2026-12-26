@@ -6,7 +6,8 @@ a redundant simplex is always exact and only costs time.
 
 The tests divide lengths before they multiply, so they do not depend on the scale.
 Entries near the smallest float32 have an absolute error. It stays far below the
-margins if the longest edge is above ``_FLOOR``. Shorter edges are never pruned.
+margins only if the longest edge is above ``FLOOR``. Callers must rescale the matrix
+for shorter edges, see ``cech._bands``. Far entries may then saturate at ``FAR``.
 
 A triangle pqr is redundant if some point c gives three triangles pqc, prc and
 qrc of strictly smaller value: their boundaries add up to that of pqr. This
@@ -20,7 +21,9 @@ import triton
 import triton.language as tl
 
 PEAK = 2.0 ** 59
-_FLOOR = tl.constexpr(1e-30)
+FAR = 2.0 ** 62
+FLOOR = 1e-30
+_FLOOR = tl.constexpr(FLOOR)
 
 
 @triton.jit

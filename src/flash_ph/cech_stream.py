@@ -19,8 +19,9 @@ import triton
 import triton.language as tl
 
 from flash_ph.boruvka import spanning_forest
-from flash_ph.cech import _MARGIN, _ball_values, _h1_bars, _odd, _radii
+from flash_ph.cech import _MARGIN, _ball_values, _check_capacity, _h1_bars, _odd, _radii
 from flash_ph.kernels import cech_stream as kernels
+from flash_ph.kernels.cech import FLOOR
 
 _BLOCK = 64      # points per spatial block and per scan step
 _TABLE = 256     # nearest neighbours per point, a multiple of _BLOCK
@@ -208,12 +209,22 @@ def _inner_points(c: _Cloud, p: Tensor, q: Tensor, stop: int) -> Tensor:
     settled = (lambda k: out[k] == -2) if stop == 1 else (lambda k: out[k] >= 0)
     for k, lists, table in c.lists(p, q, settled):
         run(k, lists, table, stop, tl.float32)
+    # Also search again if float64 does not confirm a point.
+    found = (out >= 0).nonzero()[:, 0]
+    out[found[~_confirmed(c, p[found], q[found], out[found])]] = -3
     close = (out == -3).nonzero()[:, 0]
     for k, lists, table in c.lists(p[close], q[close]):
         run(close[k], lists, table, 0, tl.float64)
-    m = out.clamp_min(0)
-    inside = _squared(c.x, p, m) + _squared(c.x, q, m) < _squared(c.x, p, q) * (1 - _MARGIN)
-    return torch.where((out >= 0) & ~inside, -1, out)
+    inside = _confirmed(c, p[close], q[close], out[close])
+    out[close[~inside]] = -1
+    return out
+
+
+def _confirmed(c: _Cloud, p: Tensor, q: Tensor, inner: Tensor) -> Tensor:
+    """Whether float64 agrees that ``inner`` is a point clearly inside the ball."""
+    m = inner.clamp_min(0)
+    return (inner >= 0) & (_squared(c.x, p, m) + _squared(c.x, q, m)
+                           < _squared(c.x, p, q) * (1 - _MARGIN))
 
 
 def _needed(c: _Cloud, p: Tensor, q: Tensor, r: Tensor) -> Tensor:
@@ -284,32 +295,38 @@ def _boundary(c: _Cloud, sides: Tensor, critical: Tensor) -> Tensor:
     return _odd(torch.cat(done))
 
 
-def stream_diagrams(points: Tensor, max_radius: float) -> tuple[Tensor, Tensor] | None:
-    """Unsorted H0 and H1, or None if the dense search should be used.
+def _to_matrix(n: int, reason: str) -> None:
+    """Leave a cloud to the dense search if it is small enough."""
+    if n > _MAX_DENSE:
+        raise OverflowError(f"{reason}. Rescale, or split off far or nearly equal points")
 
-    That is the case if it is faster, or if float32 cannot hold the scaled points.
+
+def stream_diagrams(x: Tensor, max_radius: float) -> tuple[Tensor, Tensor] | None:
+    """Unsorted H0 and H1 of distinct points, or None to use the dense search.
+
+    That is the case if it is faster, or if float32 cannot resolve all lengths.
     """
-    total = len(points)
-    # Repeated points only add zero bars, but would give very many simplices.
-    x = points.unique(dim=0)
     n, device = len(x), x.device
-    h0 = x.new_zeros((total, 2), dtype=torch.float32)
-    h0[total - n:, 1] = torch.inf
-    if n < 2:
-        return h0, h0[:0].clone()
+    h0 = x.new_zeros((n, 2), dtype=torch.float32)
+    h0[:, 1] = torch.inf
     span = float((x.double().amax(0) - x.double().amin(0)).norm())
     scale = 2.0 ** (29 - math.ceil(math.log2(span)))
     if ((x.double() * scale).float().double() != x.double() * scale).any():
-        return None
+        return _to_matrix(n, "Float32 cannot hold the scaled coordinates")
     c = _Cloud(x[_spatial_order(x)], scale)
     cutoff = 4 * max_radius ** 2
     cut = min(cutoff * scale ** 2 * (1 + c.margin), 3e38)
+    if cut <= 4 * FLOOR:
+        return _to_matrix(n, "The radius is too small relative to the extent")
     reach = 2 * max_radius * scale * (1 + 1e-6)
 
     p, q = _open_pairs(c, reach if reach < 2.0 ** 30 else math.inf, cut)
     if n <= _MAX_DENSE and len(p) > _MAX_OPEN * n * (n - 1) / 2:
         return None
     value = _squared(c.x, p, q)
+    # Pairs this short are never ruled out, so all of them are in the list.
+    if len(value) and float(value.min()) * scale ** 2 <= 2 * FLOOR:
+        return _to_matrix(n, "Some points are too close relative to the extent")
     keep = value < cutoff
     p, q, value = p[keep], q[keep], value[keep]
     inner = _inner_points(c, p, q, stop=1)
@@ -318,7 +335,7 @@ def stream_diagrams(points: Tensor, max_radius: float) -> tuple[Tensor, Tensor] 
     length, by = value[critical[order]].sort(stable=True)
     key = key[by]
     forest = spanning_forest((key // n).int(), (key % n).int(), n)
-    h0[total - n:total - n + len(forest), 1] = _radii(length[forest])
+    h0[:len(forest), 1] = _radii(length[forest])
 
     positive = torch.ones_like(key, dtype=torch.bool)
     positive[forest] = False
@@ -327,5 +344,6 @@ def stream_diagrams(points: Tensor, max_radius: float) -> tuple[Tensor, Tensor] 
         return h0, h0[:0].clone()
     keep = inner != -2
     sides, ball = _critical_triangles(c, p[keep], q[keep], cut, cutoff)
+    _check_capacity(len(key), len(ball))
     boundary = _boundary(c, sides, key)
     return h0, _radii(_h1_bars(births, length[births], boundary, len(key), ball))
