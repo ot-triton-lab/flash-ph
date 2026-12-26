@@ -23,6 +23,10 @@ from flash_ph.rips import _as_points
 # which is always exact and only costs time.
 _MARGIN = 1e-10
 
+# Larger clouds avoid the distance matrix. A finite radius makes that cheap.
+_DENSE_POINTS = 5000
+_DENSE_POINTS_WITH_RADIUS = 2000
+
 
 def _squared_distances(points: Tensor) -> Tensor:
     D = points.new_zeros((len(points),) * 2, dtype=torch.float64)
@@ -193,9 +197,11 @@ def cech_persistence(
 
     Notes
     -----
-    Stores dense n x n matrices, about 20 bytes per ordered pair at rest and
-    more while sorting. The search visits every third point of most edges if the
-    intrinsic dimension is high.
+    Above 2,000 points with a radius or 5,000 without, pairs are searched from
+    coordinates without n x n storage, see ``cech_stream``. Smaller clouds, and up
+    to 16,000 points if most pairs stay relevant, use dense matrices of about 20
+    bytes per ordered pair, more while sorting. Both give the same diagrams. The
+    search is slow for large unbounded clouds of high intrinsic dimension.
     """
     if not max_radius >= 0:
         raise ValueError(f"max_radius must be non-negative, got {max_radius}")
@@ -217,6 +223,15 @@ def cech_persistence(
 
             h0 = rips_persistence(points, 2 * float(max_radius), max_dim=0)[0]
             return [h0 / 2]
+
+        limit = _DENSE_POINTS if cutoff == float("inf") else _DENSE_POINTS_WITH_RADIUS
+        if n > limit:
+            from flash_ph.cech_stream import stream_diagrams
+
+            result = stream_diagrams(points, float(max_radius))
+            if result is not None:
+                h0, h1 = result
+                return [h0, _sort_diagram(h1[h1[:, 1] > h1[:, 0]])]
 
         D = _squared_distances(points)
         i, j, value, inner, rank, sides, ball = _critical_simplices(D, cutoff)
