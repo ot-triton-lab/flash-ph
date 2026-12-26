@@ -109,6 +109,17 @@ def test_scale_and_cutoff():
 
 
 @cuda
+@pytest.mark.parametrize("distance", [1e5, 5.6e6, 1e7, 1e10, 1e15, 1e22])
+def test_far_outlier(distance):
+    """The scale of the whole input must not affect the tests on a small cluster."""
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        d = 2 + seed % 2
+        x = np.concatenate((rng.random((9, d)), np.full((1, d), distance))).astype(np.float32)
+        _check(cech_persistence(x), _reference(x))
+
+
+@cuda
 def test_redundant_triangles_are_harmless(monkeypatch):
     """Extra triangles cost time but do not change the diagram."""
     from flash_ph.kernels import cech as kernels

@@ -1,8 +1,12 @@
 """Triton kernels that find the edges and triangles a Čech filtration needs.
 
-All kernels read a dense float32 matrix of squared distances. They discard a
-simplex only if the test holds beyond the rounding error. Keeping a redundant
-simplex is always exact and only costs time.
+All kernels read a dense float32 matrix of squared distances of at most ``PEAK``.
+They discard a simplex only if the test holds beyond the rounding error. Keeping
+a redundant simplex is always exact and only costs time.
+
+The tests divide lengths before they multiply, so they do not depend on the scale.
+Entries near the smallest float32 have an absolute error. It stays far below the
+margins if the longest edge is above ``_FLOOR``. Shorter edges are never pruned.
 
 A triangle pqr is redundant if some point c gives three triangles pqc, prc and
 qrc of strictly smaller value: their boundaries add up to that of pqr. This
@@ -14,6 +18,9 @@ import torch
 from torch import Tensor
 import triton
 import triton.language as tl
+
+PEAK = 2.0 ** 59
+_FLOOR = tl.constexpr(1e-30)
 
 
 @triton.jit
@@ -49,10 +56,13 @@ def _pairs(D, OUT, n, BQ: tl.constexpr, BS: tl.constexpr):
             best = tl.minimum(best, low)
             # depth: L/4 - |s - mid|^2.  off: squared distance of s from line pq.
             l = L[:, None]
-            depth = (l - total) * 0.5
-            deep = depth > l * 1e-3
-            off = total * 0.5 - l * 0.25 - (a - b) * (a - b) / (4 * tl.where(deep, l, 1.0))
-            kill = deep & (3 * depth * depth * 0.999 > l * (off + 1e-6 * l))
+            # Both are relative to l.
+            unit = tl.where(l > _FLOOR, l, 1.0)
+            depth = (l - total) / unit * 0.5
+            deep = (depth > 1e-3) & (l > _FLOOR)
+            skew = tl.where(deep, a - b, 0.0) / unit
+            off = 0.25 - depth - skew * skew * 0.25
+            kill = deep & (3 * depth * depth * 0.999 > off + 1e-6)
             done = done | (tl.max(kill.to(tl.int32), 1) > 0)
             s0 += BS
             live = (s0 < n) & (tl.min(done.to(tl.int32), 0) == 0)
@@ -73,8 +83,8 @@ def _ball(x, y, z):
     c = tl.maximum(high, z)
     t = (b - c) + a
     acute = t > 0
-    area = tl.where(acute, 2 * a * b - t * t * 0.5, 1.0)
-    return tl.where(acute, 2 * a * b * c / area, c)
+    ratio = (t / tl.where(acute, a, 1.0)) * (t / tl.where(acute, b, 1.0))
+    return tl.where(acute, c / (1 - ratio * 0.25), c)
 
 
 @triton.jit
@@ -109,7 +119,7 @@ def _triangles(
         group += 1
         if group == K:
             group = 0
-    use = (best < 2 * L)[:, None]
+    use = ((best < 2 * L) & (L > _FLOOR))[:, None]
     W = D + w.to(tl.int64)[:, None] * n
     wp = tl.load(W + p, use, 0.0)
     wq = tl.load(W + q, use, 0.0)
@@ -160,7 +170,7 @@ def _needed(D, TP, TQ, TR, OUT, n, BS: tl.constexpr):
     acute = (pr - pq) + qr > 1e-6 * pq  # pq is the longest edge
     needed = tl.full([], 1, tl.int32)
     s0 = 0
-    live = True
+    live = pq > _FLOOR
     while live:
         s = s0 + tl.arange(0, BS)
         ok = s < n
