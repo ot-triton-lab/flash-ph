@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 @pytest.fixture
 def both(monkeypatch):
     """Diagrams of the dense and the streaming path for one input."""
-    monkeypatch.setattr(stream, "_MAX_DENSE", 0)
+    monkeypatch.setattr(stream, "_MAX_OPEN", 1)
 
     def run(x, r=math.inf):
         results = []

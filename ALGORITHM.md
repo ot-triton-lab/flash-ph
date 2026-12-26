@@ -269,7 +269,9 @@ filtration value $v$. It keeps only edges and triangles that can matter.
    is inside all balls through $p$ and $q$ centred there, $pq$ needs no scan.
 
 Triton kernels test all pairs, all third points and all $c$ in float32, and drop
-a simplex only beyond the rounding error. Keeping a redundant simplex does not
+a simplex only beyond the rounding error. If edges below the cutoff differ in length
+by more than about $10^{24}$, the matrix is rescaled for the short ones, so that their
+squares do not underflow. Float64 confirms every inner point. Keeping a redundant simplex does not
 change the diagram. On 1,000 points near the 19-sphere, 21.1 million empty acute
 triangles shrink to about 393,000 for 324,650 classes.
 
@@ -279,7 +281,8 @@ handles the other edges. Rips edge collapse and the early stop for H1 do not
 apply, since they need the value of a triangle to be its longest edge.
 
 The pair scan is $O(n^3)$ in the worst case but usually ends early for data of
-low intrinsic dimension. Memory is $O(n^2)$.
+low intrinsic dimension. The matrices take $O(n^2)$ memory. Triangles can take more,
+up to $O(n^3)$ for many cocircular points, since rule 3 needs strictly smaller values.
 
 ### Search without a distance matrix
 
@@ -288,7 +291,8 @@ survive rule 4, plus the needed triangles (`cech_stream.py`).
 
 1. **Order.** Median splits along principal directions put nearby points into
    blocks of 64, each with an enclosing ball. Every point also gets a table of its
-   256 nearest neighbours and a radius within which that table is complete.
+   256 nearest points, itself included, up to rounding, and a radius within which
+   that table is surely complete.
 2. **Pairs.** Only block pairs within reach of `max_radius` are enumerated. For a
    point $p$ and a neighbour $s$, the inner product $(s-p) \cdot (q-p)$ decides rule
    4 for all $q$ of a block at once. Pairs ruled out by one of the 32 nearest
@@ -297,18 +301,25 @@ survive rule 4, plus the needed triangles (`cech_stream.py`).
    $pq$ lie within $\frac{\sqrt 3}{2}|pq|$ of its midpoint. The scan reads the
    neighbour table if it is complete up to $|pq|$, otherwise the blocks that meet
    this ball. Long pairs first try 2,048 random points, which settle most of them.
-   A point $c$ of rule 3 may lie farther away. Missing it keeps a redundant triangle.
+   The table can miss a point $c$ of rule 3, which only keeps a redundant triangle.
 4. **Gradient.** Inner points of the edges on replacement paths are found on demand.
    The choice depends only on the edge.
 
 Float32 sums from coordinates have a relative error of about $d \cdot 2^{-24}$, so the
 margins grow with $d$. For triangles the bounds on $v$ are directed: the error of
 $a + b - c$ is relative to the longest side and can exceed a very short one. If
-float32 cannot tell whether an edge has an inner point, a float64 scan decides.
+float32 cannot tell whether an edge has an inner point, or float64 does not confirm
+the point it found, a float64 scan decides.
 Dropping obtuse triangles relies on that decision.
 
 If more than 10% of all pairs survive step 2, as in unbounded clouds of high
-intrinsic dimension, clouds of up to 16,000 points use the matrix instead.
+intrinsic dimension, clouds of up to 16,000 points use the matrix instead. So do
+clouds whose shortest lengths or radius are below about $10^{-24}$ of the extent. Larger
+ones raise an error in that case.
+
+Both searches first merge repeated points, which only add zero H0 bars. Squared
+lengths are float64 sums, so values that agree within their rounding error count as
+tied, also at the cutoff.
 
 ## 4. Complexity Analysis
 

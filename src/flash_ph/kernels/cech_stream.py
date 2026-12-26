@@ -3,14 +3,17 @@
 They apply the tests of ``kernels.cech`` to coordinates instead of a distance
 matrix. X is (d, n) float32, scaled so that squared distances stay below 2**59.
 M is the relative margin of every test, above the rounding error of a sum of d
-squares. As there, discarding needs a clear test and keeping is always exact.
+squares. As there, discarding needs a clear test and keeping is always exact. Callers
+must not pass pairs with a squared length near or below the FLOOR of ``kernels.cech``.
 """
 from __future__ import annotations
 
 import triton
 import triton.language as tl
 
-_FLOOR = tl.constexpr(1e-30)
+from flash_ph.kernels.cech import FLOOR
+
+_FLOOR = tl.constexpr(FLOOR)
 
 
 @triton.jit
