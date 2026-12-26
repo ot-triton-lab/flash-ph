@@ -281,6 +281,35 @@ apply, since they need the value of a triangle to be its longest edge.
 The pair scan is $O(n^3)$ in the worst case but usually ends early for data of
 low intrinsic dimension. Memory is $O(n^2)$.
 
+### Search without a distance matrix
+
+Larger clouds apply the same rules to coordinates and store only pairs that
+survive rule 4, plus the needed triangles (`cech_stream.py`).
+
+1. **Order.** Median splits along principal directions put nearby points into
+   blocks of 64, each with an enclosing ball. Every point also gets a table of its
+   256 nearest neighbours and a radius within which that table is complete.
+2. **Pairs.** Only block pairs within reach of `max_radius` are enumerated. For a
+   point $p$ and a neighbour $s$, the inner product $(s-p) \cdot (q-p)$ decides rule
+   4 for all $q$ of a block at once. Pairs ruled out by one of the 32 nearest
+   neighbours of $p$ are never stored.
+3. **Scans.** Inner points of $pq$ and third vertices of triangles with longest edge
+   $pq$ lie within $\frac{\sqrt 3}{2}|pq|$ of its midpoint. The scan reads the
+   neighbour table if it is complete up to $|pq|$, otherwise the blocks that meet
+   this ball. Long pairs first try 2,048 random points, which settle most of them.
+   A point $c$ of rule 3 may lie farther away. Missing it keeps a redundant triangle.
+4. **Gradient.** Inner points of the edges on replacement paths are found on demand.
+   The choice depends only on the edge.
+
+Float32 sums from coordinates have a relative error of about $d \cdot 2^{-24}$, so the
+margins grow with $d$. For triangles the bounds on $v$ are directed: the error of
+$a + b - c$ is relative to the longest side and can exceed a very short one. If
+float32 cannot tell whether an edge has an inner point, a float64 scan decides.
+Dropping obtuse triangles relies on that decision.
+
+If more than 10% of all pairs survive step 2, as in unbounded clouds of high
+intrinsic dimension, clouds of up to 16,000 points use the matrix instead.
+
 ## 4. Complexity Analysis
 
 ### Per-Stage Costs

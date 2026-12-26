@@ -74,8 +74,14 @@ h0, h1 = cech_persistence(pts, max_radius=0.5)    # strict cutoff
 enters at the radius of its minimum enclosing ball, so the filtration has the
 homology of the union of balls. Values are radii: an edge enters at half its
 length, whereas `rips_persistence` uses the full length. The ambient dimension
-hardly matters, but time grows with the intrinsic dimension. Dense distance
-matrices limit the number of points: 10,000 points peak at about 4 GB.
+hardly matters, but time grows with the intrinsic dimension.
+
+Small clouds use dense distance matrices. Above 2,000 points with a radius, or
+5,000 without, the search works from coordinates and stores only the few pairs
+and triangles that can matter. Set `max_radius` for large clouds. On an A40,
+100,000 points near a surface in 50 dimensions take 1.4 s and 2.3 GB at a radius
+where each point has about 900 neighbours. Unbounded clouds of high intrinsic
+dimension still use matrices up to 16,000 points and get slow beyond that.
 
 ### Simplex pairs
 
