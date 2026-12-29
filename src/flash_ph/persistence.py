@@ -127,10 +127,10 @@ def _validate_dim(max_dim) -> int:
 def _prepare_rips_points(points, max_dim, *, auto=False):
     points = _as_points(points)
     _validate_dim(max_dim)
-    if max_dim == 2 and not (auto and points.is_cuda) and (
+    if max_dim == 2 and points.is_cuda and not auto and (
             points.shape[0] >= (1 << _VERTEX_PACK_BITS)):
         raise ValueError(
-            f"H2 requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
+            f"This CUDA H2 query requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
             f"got n={points.shape[0]}. Automatic diagrams of points on CUDA have no such limit."
         )
     return points
@@ -173,7 +173,7 @@ def rips_persistence(
         With H2, distant clusters need one. All other backends need a sparse graph.
     max_dim : int
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
-        H2 requires n < 65536 except with automatic diagrams on CUDA.
+        Explicit CUDA backends require n < 65536 for H2.
     backend : str
         On CUDA, ``'auto'`` (default) searches edge links on the GPU and
         reduces the remaining boundaries on the GPU and CPU. ``'giotto'``

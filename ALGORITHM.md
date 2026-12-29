@@ -716,7 +716,7 @@ columns in a pool and raise `MemoryError` if it exceeds its capacity.
    matter. Every edge needs an end with at most 32,768 earlier neighbours, unless near
    neighbours or bit rows settle it. Otherwise `MemoryError` is raised.
 2. CPU simplex-pair queries raise `OverflowError` above $(2^{31}-1)/3$ triangles and
-   `MemoryError` if stored columns exceed 100 million entries. Pair queries for H2 pack vertices
+   `MemoryError` if stored columns exceed 100 million entries. CUDA queries for H2 pairs pack vertices
    into 16 bits and need $n < 65{,}536$. Explicit GPU diagrams and simplex queries use parallel
    sparse column operations, whose cost depends on the number of unresolved pivots, the length of
    dependent chains, and the size of intermediate supports.
