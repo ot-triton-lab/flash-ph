@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph.cohomology_general import _general_cohomology_reduce_v2
+from flash_ph.cpu_cohomology import reduce_columns
 from flash_ph.kernels import triangle_kernel
 from flash_ph.rips import rips_filtration
 
@@ -41,8 +41,7 @@ def test_tetrahedron_budget(complete_graph):
 
 def test_chunk_outputs_do_not_retain_full_column_buffers():
     # Run the same code without JIT to inspect NumPy backing arrays directly.
-    reduce_chunk = getattr(_general_cohomology_reduce_v2, "py_func",
-                           _general_cohomology_reduce_v2)
+    reduce_chunk = getattr(reduce_columns, "py_func", reduce_columns)
     n = 1000
     order = np.array([901, 600, 110], dtype=np.intp)
     output = reduce_chunk(
@@ -60,11 +59,11 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
 
 
 def test_cpu_simplex_pairs_have_no_triangle_limit(monkeypatch):
-    from flash_ph import reduce_h1_gpu, rips_persistence_pairs
+    from flash_ph import cpu_h1_pairs, rips_persistence_pairs
 
     limits = []
-    enumerate_ = reduce_h1_gpu.triangle_enumerate
-    monkeypatch.setattr(reduce_h1_gpu, "triangle_enumerate",
+    enumerate_ = cpu_h1_pairs.triangle_enumerate
+    monkeypatch.setattr(cpu_h1_pairs, "triangle_enumerate",
                         lambda *a, **k: limits.append(k["max_triangles"]) or enumerate_(*a, **k))
     # A 5-clique and a separate square with essential H1.
     x = torch.tensor([[0., 0.]] * 5 + [[4., 0.], [5., 0.], [4., 1.], [5., 1.]])

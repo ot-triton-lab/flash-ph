@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import graph, h1, h2, rips_h1, rips_h2, rips_persistence
+from flash_ph import graph, h1, h2, rips_bits, rips_h2, rips_persistence
 from flash_ph.edges import pair_squares
 from flash_ph.rips_h1 import Rips
+from flash_ph import planner
 from flash_ph.testing.reference import CLOUDS, bars, cloud, exact_complex, full_complex
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -100,12 +101,12 @@ def test_wide_link():
 def _use_bits(monkeypatch, held=128):
     """Search all links with rows of bits, with some matrices at a time."""
     monkeypatch.setattr(rips_h2, "_BIT_WORK", 0)
-    monkeypatch.setattr(rips_h1, "_BIT_FIRST", 2)
-    monkeypatch.setattr(rips_h1, "_BIT_GRAPHS", held)
+    monkeypatch.setattr(rips_bits, "FIRST", 2)
+    monkeypatch.setattr(rips_bits, "_BIT_GRAPHS", held)
 
 
 def _search(points):
-    g = h1._graph(Rips, points, math.inf)
+    g = planner.build_graph(Rips, points, math.inf)
     ends = g.ends(slice(len(g.length)))
     rank = {pair: i for i, (p, q) in enumerate(ends.tolist()) for pair in [(p, q), (q, p)]}
     return g, ends, rank, rips_h2.search(g, ends, math.inf, len(ends) + 1)
@@ -276,8 +277,8 @@ def test_stop(monkeypatch, case):
         monkeypatch.setattr(h1, "_beyond", lambda *args: None)
     elif case == "unproven":
         monkeypatch.setattr(h2, "_settled", lambda *args: False)
-    monkeypatch.setattr(h1, "_TRIAL", 32)
-    monkeypatch.setattr(h1, "_FIRST", (128, 6))
+    monkeypatch.setattr(planner, "TRIAL_PAIRS", 32)
+    monkeypatch.setattr(planner, "_FIRST", (128, 6))
     monkeypatch.setattr(h2, "_reduce", traced)
     found = rips_persistence(points, math.inf, 2)
     assert bars(found) == bars(expected)
@@ -294,7 +295,7 @@ def test_sample_bound_and_cutoff(monkeypatch):
     """The last death in a sample is rounded up, but the graph must not pass the cutoff."""
     points = cloud("sphere", 1000, 3, 1)
     bounds, limits = [], []
-    last_death, reduce = h1.last_death, h2._reduce
+    last_death, reduce = planner.last_death, h2._reduce
 
     def bound(*args):
         bounds.append(last_death(*args))
@@ -305,10 +306,10 @@ def test_sample_bound_and_cutoff(monkeypatch):
         return reduce(g, limit, late, *args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(h1, "_TRIAL", 32)
-        patch.setattr(h1, "_FIRST", (40_000, 6))
-        patch.setattr(h1, "_SAMPLE", 100)
-        patch.setattr(h1, "last_death", bound)
+        patch.setattr(planner, "TRIAL_PAIRS", 32)
+        patch.setattr(planner, "_FIRST", (40_000, 6))
+        patch.setattr(planner, "_SAMPLE", 100)
+        patch.setattr(planner, "last_death", bound)
         patch.setattr(h2, "_reduce", traced)
         rips_persistence(points, math.inf, 2)
         above = np.float32(math.sqrt(bounds[-1]))
@@ -336,13 +337,14 @@ def test_equal_lengths(monkeypatch, case):
         points, limit = torch.cat((wide, square + 100)), 2 + 1e-10
 
     def first(late):
-        g = h1._graph(Rips, late.points, limit)
+        g = planner.build_graph(Rips, late.points, limit)
         pairs, square = map(torch.cat, zip(*late.open_pairs(g, limit, 1 << 10)))
         critical = late.witnesses(pairs) < 0
         square, order = square[critical].sort(stable=True)
-        return limit, pairs[critical][order], square, h1._Lengths(late.points, late.cutoff), g
+        return planner.InitialGraph(limit, pairs[critical][order], square,
+                                    planner.LengthSample(late.points, late.cutoff), g)
 
-    monkeypatch.setattr(h1, "_first_limit", first)
+    monkeypatch.setattr(planner, "initial_graph", first)
     for beyond in (h1._beyond, lambda *args: None):
         monkeypatch.setattr(h1, "_beyond", beyond)
         found = bars(rips_persistence(points.cuda(), 2., 2))
@@ -369,8 +371,8 @@ def test_sample_batch_reuse_and_retry(monkeypatch, held):
     points = torch.cat((eye, -eye))
     expected = full_complex("rips", points.cpu(), math.inf, 2)
     _use_bits(monkeypatch, held)
-    monkeypatch.setattr(rips_h1, "_BIT_FIRST", 1)
-    monkeypatch.setattr(rips_h1, "_BIT_RATIO", 1.25)
+    monkeypatch.setattr(rips_bits, "FIRST", 1)
+    monkeypatch.setattr(rips_bits, "RATIO", 1.25)
     monkeypatch.setattr(rips_h2, "_MANY", 0)
     monkeypatch.setattr(rips_h2, "_SAMPLE", 3)
     builds, capacities = [], []

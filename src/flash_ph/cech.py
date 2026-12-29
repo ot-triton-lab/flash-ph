@@ -15,10 +15,11 @@ import math
 
 import torch
 from torch import Tensor
-import triton
 
 from flash_ph import edges
+from flash_ph.cech_geometry import ball_values, margin, radius
 from flash_ph.edges import pair_squares
+from flash_ph.geometry import CellSearch
 from flash_ph.graph import Graph
 from flash_ph.h1 import Search
 from flash_ph.kernels import cech as kernels
@@ -35,24 +36,6 @@ _MANY = 1 << 16
 # Squares that differ by more than this factor need separate scales in float32.
 _BAND = 2.0 ** -90
 _FAR = 2.0 ** 60
-
-
-def margin(d: int) -> float:
-    """Relative margin of "clearly" inside or obtuse, by float64 squares of d coordinates.
-
-    It is 64 times their error. A simplex within it is kept, which only costs time.
-    """
-    return (d + 8) * 2.0 ** -47
-
-
-def _ball_values(*sides: Tensor) -> Tensor:
-    """Squared ball diameters of triangles from squared sides, the longest one first."""
-    out = torch.empty_like(sides[0])
-    if len(out):
-        late_kernels.ball_values[(triton.cdiv(len(out), 128),)](
-            *(side.contiguous() for side in sides), out, len(out), BLOCK=128,
-            enable_fp_fusion=False)
-    return out
 
 
 def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> Tensor:
@@ -116,16 +99,17 @@ class Cech:
     def value(square: Tensor) -> Tensor:
         return square
 
-    lengths = staticmethod(pair_squares)
+    @staticmethod
+    def lengths(points: Tensor, i: Tensor, j: Tensor, cutoff: float = math.inf) -> Tensor:
+        return pair_squares(points, i, j, cutoff)
 
     @staticmethod
     def square(value: float) -> float:
         return value
 
     @staticmethod
-    def unit(value: Tensor) -> Tensor:
-        """What diagrams show of the internal values: radii."""
-        return (value.sqrt() / 2).float()
+    def unit(square: Tensor) -> Tensor:
+        return radius(square)
 
     @staticmethod
     def is_witness(late: Late, i: Tensor, j: Tensor, m: Tensor) -> Tensor:
@@ -148,17 +132,17 @@ class Cech:
         # Ranks break ties, so each triangle comes from exactly one longest edge.
         triangles = triangles[triangles[:, 2] < triangles[:, 0]]
         sides = squares[triangles.T]
-        ball = _ball_values(*sides)
+        ball = ball_values(*sides)
         clear = 1 - margin(graph.points.shape[1])
         keep = (sides[1] + sides[2] >= sides[0] * clear) & (ball < limit)
         ball, order = ball[keep].sort(stable=True)
         return Search(faces, triangles[keep][order], ball)
 
     @staticmethod
-    def tetrahedra(*args):
+    def tetrahedra(graph: Graph, ends: Tensor, limit: float, size: int) -> CellSearch:
         from flash_ph.cech_h2 import search
 
-        return search(*args)
+        return search(graph, ends, limit, size)
 
     @staticmethod
     def settle(late: Late, pairs: Tensor) -> Tensor:
@@ -200,7 +184,7 @@ class Cech:
             late.margin, K=4, **options), 2, p.device, most=shared.MOST_TRIANGLES)
         pair, r = out.T.contiguous()
         p, q = p[pair.long()], q[pair.long()]
-        ball = _ball_values(*(pair_squares(late.points, *ends)
+        ball = ball_values(*(pair_squares(late.points, *ends)
                               for ends in ((p, q), (p, r), (q, r))))
         covered = torch.zeros_like(p)
         if len(p):

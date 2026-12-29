@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import graph, h1
+from flash_ph import graph, planner
 from flash_ph.edges import pair_squares
 from flash_ph.rips import rips_filtration
 from flash_ph.rips_h1 import Rips, squared
@@ -23,7 +23,7 @@ def test_neighbour_lists(monkeypatch, name, n, d, r, rows):
     # Longer lists than the widest kernel are sorted globally.
     monkeypatch.setattr(graph, "_ROWS", rows)
     x = cloud(name, n, d, 7)
-    f, g = rips_filtration(x, r), h1._graph(Rips, x, squared(r))
+    f, g = rips_filtration(x, r), planner.build_graph(Rips, x, squared(r))
     E = len(g.length)
     assert torch.equal(g.length, f.edge_dist)
     ends = [tuple(ab) for ab in g.ends(slice(E)).tolist()]
@@ -55,7 +55,7 @@ def test_neighbour_lists(monkeypatch, name, n, d, r, rows):
 
 def test_no_table_for_nearly_empty_graphs():
     for n, some in ((1 << 11, True), (1 << 17, False)):
-        g = h1._graph(Rips, torch.arange(float(n), device="cuda")[:, None], squared(1.01))
+        g = planner.build_graph(Rips, torch.arange(float(n), device="cuda")[:, None], squared(1.01))
         assert len(g.length) == n - 1 and (len(g.table) > 0) == some
 
 
@@ -64,7 +64,7 @@ def test_ranks_of_pairs(monkeypatch, table):
     if not table:
         monkeypatch.setattr(graph, "_TABLE_BLOCKS", 0)
     x = cloud("normal", 900, 3, 6)
-    g = h1._graph(Rips, x, 1.)
+    g = planner.build_graph(Rips, x, 1.)
     i, j = torch.randint(len(x), (2, 5000), device="cuda", dtype=torch.int32)
     i, j = i[i != j], j[i != j]
     rank = g.ranks(i, j)
@@ -76,7 +76,7 @@ def test_ranks_of_pairs(monkeypatch, table):
 
 def test_kernels_by_width():
     x = cloud("normal", 900, 3, 6)
-    g = h1._graph(Rips, x, 4.)
+    g = planner.build_graph(Rips, x, 4.)
     rows = g.rows(torch.arange(len(g.order), device="cuda"))
     seen, last = [], 0
     for order, options in g.by_width(rows):

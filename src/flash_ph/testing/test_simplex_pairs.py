@@ -144,7 +144,7 @@ def test_apparent_query_skips_forest_and_reduction(monkeypatch):
         pytest.fail("The apparent query entered the persistence reducer")
 
     monkeypatch.setattr("flash_ph.persistence.spanning_forest", unexpected)
-    monkeypatch.setattr("flash_ph.reduce_h1_gpu._prepare_numba_state", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_h1_pairs._prepare_numba_state", unexpected)
     cloud = torch.tensor(SQUARE, dtype=torch.float32)
     assert _rows(rips_apparent_pairs(cloud, 1.5)[1]) == [
         ((1, 2), (0, 1, 2)), ((0, 3), (0, 1, 3)),

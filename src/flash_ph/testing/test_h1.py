@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import cech_persistence, edges, graph, h1, late, rips_persistence
+from flash_ph import automatic, cech_persistence, edges, graph, h1, late, planner, rips_persistence
 from flash_ph.cech import Cech
 from flash_ph.edges import pair_squares
 from flash_ph.rips_h1 import Rips
@@ -37,42 +37,43 @@ def same(a, b):
 def in_one_graph(monkeypatch, kind, x, r=INF):
     """Diagrams from a graph with all pairs, which needs no stopping rule."""
     with monkeypatch.context() as m:
-        m.setattr(h1, "_TRIAL", 1 << 60)
+        m.setattr(planner, "TRIAL_PAIRS", 1 << 60)
         return persistence(kind, x, r)
 
 
 def record_graphs(monkeypatch):
     """Number of points, squared limit and number of edges for each graph."""
-    graphs, build = [], h1._graph
+    graphs, build = [], planner.build_graph
 
     def spy(kind, points, limit):
         found = build(kind, points, limit)
         graphs.append((len(points), limit, len(found.length)))
         return found
-    monkeypatch.setattr(h1, "_graph", spy)
+    monkeypatch.setattr(planner, "build_graph", spy)
     return graphs
 
 
 def start_small(monkeypatch):
     """Try a graph with 24 edges per point first, also for few points."""
-    monkeypatch.setattr(h1, "_TRIAL", 1)
-    monkeypatch.setattr(h1, "_FIRST", (1, 24))
+    monkeypatch.setattr(planner, "TRIAL_PAIRS", 1)
+    monkeypatch.setattr(planner, "_FIRST", (1, 24))
 
 
 def start_with(monkeypatch, share):
     """Begin with a graph of this share of the pairs, whatever classes that leaves."""
     def first(late):
-        lengths = h1._Lengths(late.points, late.cutoff)
+        lengths = planner.LengthSample(late.points, late.cutoff)
         limit = lengths.quantile(share * lengths.every)
         none = torch.empty((0, 2), dtype=torch.int32, device="cuda")
         if not late.usable or not 0 < limit < late.cutoff:
-            return late.cutoff, none, none.new_empty(0, dtype=torch.float64), lengths, None
-        found = h1._graph(late.kind, late.points, limit)
+            return planner.InitialGraph(late.cutoff, none, none.new_empty(0, dtype=torch.float64),
+                                        lengths, None)
+        found = planner.build_graph(late.kind, late.points, limit)
         pairs, square = map(torch.cat, zip(*late.open_pairs(found, limit, INF)))
         square, order = square.sort()
         keep = late.witnesses(pairs[order], stop=True) < 0
-        return limit, pairs[order][keep], square[keep], lengths, found
-    monkeypatch.setattr(h1, "_first_limit", first)
+        return planner.InitialGraph(limit, pairs[order][keep], square[keep], lengths, found)
+    monkeypatch.setattr(planner, "initial_graph", first)
 
 
 def always_scan(monkeypatch):
@@ -98,7 +99,7 @@ def test_matches_the_full_complex(monkeypatch, kind, name, search):
         monkeypatch.setattr("flash_ph.cech.MAX_AXES", 0)
     elif search == "graphs":
         monkeypatch.setattr(h1, "_beyond", lambda *a: None)
-        monkeypatch.setattr(h1, "_SAMPLE", 12)
+        monkeypatch.setattr(planner, "_SAMPLE", 12)
     elif search == "scans":
         always_scan(monkeypatch)
         monkeypatch.setattr(late, "_SIZE", 16)
@@ -144,12 +145,12 @@ def test_distant_points_do_not_need_all_pairs(monkeypatch, kind):
     ({1: 1e4, 0: 1e14, 9: 1e30}, (17, 18))])
 def test_points_that_only_join(monkeypatch, kind, far, left, dim):
     """Points far away are left out. Čech simplices with them must have the same radius."""
-    monkeypatch.setattr(h1, "_MOST_FAR", 4)
+    monkeypatch.setattr(automatic, "_MOST_FAR", 4)
     x, sizes = cloud("normal", 20, 3, 5), []
     for k, distance in far.items():
         x[k] = distance * x.new_tensor([1, -.5, .25])
     x = torch.cat((x, x[:3]))
-    monkeypatch.setattr(h1, "Late", lambda kind, points, cutoff:
+    monkeypatch.setattr(automatic, "Late", lambda kind, points, cutoff:
                         sizes.append(len(points)) or late.Late(kind, points, cutoff))
     assert bars(persistence(kind, x, INF, dim)) == full_complex(kind, x, INF, max(dim, 1))[:dim + 1]
     assert sizes == [left[kind == "cech"]]
@@ -167,8 +168,8 @@ def test_one_distant_point_in_a_large_cloud(kind):
 
 def test_h0_from_the_shortest_pairs(monkeypatch, kind):
     """If they connect all points, no search for later critical pairs is needed."""
-    searches, first = [], h1._first_limit
-    monkeypatch.setattr(h1, "_first_limit", lambda late: searches.append(late.n) or first(late))
+    searches, first = [], planner.initial_graph
+    monkeypatch.setattr(planner, "initial_graph", lambda late: searches.append(late.n) or first(late))
     for name, d, count in (("sphere", 70, 0), ("clusters", 3, 1)):
         x = cloud(name, 3000, d, 0)
         expected = rips_persistence(x.cpu(), INF, 0)[0]
@@ -249,7 +250,7 @@ def test_scans_that_give_up(monkeypatch, kind):
 def test_out_of_memory(monkeypatch, kind):
     def full(*args):
         raise torch.cuda.OutOfMemoryError
-    monkeypatch.setattr(h1, "_first_limit", full)
+    monkeypatch.setattr(planner, "initial_graph", full)
     with pytest.raises(MemoryError, match="smaller cutoff"):
         persistence(kind, cloud("normal", 50, 2, 0))
 
@@ -265,7 +266,7 @@ def test_h1_does_not_depend_on_max_dim(kind):
 def test_loops_that_die_late(monkeypatch, kind):
     """A long loop without outliers."""
     x = cloud("circle", 800, 2, 2)
-    monkeypatch.setattr(h1, "_SAMPLE", 100)
+    monkeypatch.setattr(planner, "_SAMPLE", 100)
     start_small(monkeypatch)
     beyond = h1._beyond
     for r in (INF, .7):
@@ -306,8 +307,8 @@ def test_limited_memory(monkeypatch, kind):
     x = cloud("normal", 700, 3, 4)
     expected = in_one_graph(monkeypatch, kind, x)
     start_small(monkeypatch)
-    monkeypatch.setattr(h1, "_LARGE", 1000)
-    monkeypatch.setattr(h1, "_room", lambda points: 60_000)
+    monkeypatch.setattr(planner, "LARGE_PAIRS", 1000)
+    monkeypatch.setattr(planner, "edge_budget", lambda points: 60_000)
     monkeypatch.setattr(late.Late, "work", lambda *a: INF)
     graphs = record_graphs(monkeypatch)
     assert same(persistence(kind, x), expected)
@@ -467,7 +468,7 @@ def test_open_pairs(kind, name, owner):
         limit = 4 * radius(x, .2) ** 2
         search = late.Late(rules, x, 4 * radius(x, .9) ** 2)
         pairs, square = map(torch.cat, zip(*search.open_pairs(
-            h1._graph(rules, x, limit), limit, INF, owner)))
+            planner.build_graph(rules, x, limit), limit, INF, owner)))
         assert torch.equal(square, pair_squares(x, *pairs.T)) and (pairs[:, 0] < pairs[:, 1]).all()
         assert (square >= limit).all() and (square < search.cutoff).all()
         every = torch.combinations(torch.arange(len(x), device="cuda")).int()

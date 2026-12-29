@@ -18,6 +18,7 @@ import triton
 
 from flash_ph import edges
 from flash_ph.edges import pair_squares
+from flash_ph.geometry import Geometry
 from flash_ph.kernels import late as kernels
 
 # Coordinates are used up to this dimension.
@@ -75,10 +76,10 @@ def emit(launch, columns: int, device, capacity: int = 1 << 20, dtype=torch.int3
 class Late:
     """Distinct points in spatial order, for pairs with squares below ``cutoff``.
 
-    ``kind`` has the rules of a Rips or Čech filtration, see ``h1.py``.
+    ``kind`` supplies the Rips or Čech rules declared in ``geometry.py``.
     """
 
-    def __init__(self, kind, points: Tensor, cutoff: float):
+    def __init__(self, kind: Geometry[Late], points: Tensor, cutoff: float):
         self.kind, self.points = kind, points
         self.n, self.d = points.shape
         # A cutoff becomes about 1, or else the largest coordinate 2**25. Then all squared

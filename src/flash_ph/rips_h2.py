@@ -28,7 +28,7 @@ from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import rips_h2 as kernels
 from flash_ph.late import emit
-from flash_ph.rips_h1 import bit_rows, rank_matrix
+from flash_ph.rips_bits import bit_rows, rank_matrix
 
 # Fewest edges times the degree by which a graph is too dense for lists.
 _BIT_WORK = 1 << 24
@@ -91,7 +91,8 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         launch(ends.new_empty((1, 3)), count, 0, step=_SAMPLE)
         room = int(1.1 * _SAMPLE * int(count))
     tree = emit(launch, 3, ends.device, max(1 << 16, room))
-    del saved, ranks
+    # Release both buffers captured by the launch closures before sorting.
+    saved = ranks = None
     if len(tree) >= 1 << 31:
         raise MemoryError("Too many link edges for exact H2")
     edge, x, parent = tree.T

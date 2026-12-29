@@ -28,7 +28,7 @@ def test_isolated_vertices_are_not_passed_to_giotto(monkeypatch, device):
 
 
 def test_triangle_order_beyond_the_int64_colex_range():
-    from flash_ph.reduce_h1_gpu import _ranked_triangles
+    from flash_ph.cpu_h1_pairs import _ranked_triangles
 
     # Two triangles share their last edge (0, 1). Vertex 2 comes first.
     far, n = 2_097_154, 2_097_155

@@ -75,7 +75,9 @@ spanning forest ──► gradient flow ──► pairing ──► any class le
 | `graph.py` | Neighbour lists, lookup of edges |
 | `rips_h1.py`, `kernels/critical.py` | Rules and search for Rips |
 | `cech.py`, `kernels/cech.py` | Rules and search for Čech |
-| `h1.py` | The loop above, boundaries |
+| `automatic.py` | Preprocessing, dimension dispatch, H0-only queries and output units |
+| `planner.py` | First graph, sampled lengths, edge budgets and graph growth |
+| `h1.py` | H1 stopping rules, boundaries and pairing |
 | `late.py`, `kernels/late.py` | Search beyond the graph, for both |
 | `boruvka.py`, `kernels/gradient.py` | Spanning forest, gradient flow |
 | `_h1_pairs.py`, `kernels/pairing.py` | Pairing of births with triangles or tetrahedra |

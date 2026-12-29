@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import _cpu_blocks as blocks, persistence as giotto, rips_persistence
+from flash_ph import _cpu_blocks as blocks, giotto, rips_persistence
 
 
 def _squares(k):

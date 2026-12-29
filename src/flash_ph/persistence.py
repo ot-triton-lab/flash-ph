@@ -5,154 +5,19 @@ Pair queries and explicit GPU diagram requests use batched boundary reduction.
 """
 from __future__ import annotations
 
-from typing import NamedTuple
-
-import numpy as np
 import torch
 from torch import Tensor
 
-from flash_ph.rips import (
-    RipsFiltration, _as_points, _validate_cutoff, rips_filtration, sorted_edges,
-)
+from flash_ph import giotto
+from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import spanning_forest
+from flash_ph.rips import (
+    RipsFiltration, _as_points, _edge_vertices, _validate_cutoff, rips_filtration, sorted_edges,
+)
 
 _VERTEX_PACK_BITS = 16
 _VALID_BACKENDS = ("auto", "gpu", "giotto")
 
-
-class SimplexPairs(NamedTuple):
-    """Paired simplex vertices in one homology dimension.
-
-    For dimension d and P pairs, birth_vertices and death_vertices have
-    shapes (P, d + 1) and (P, d + 2). Both are int32 tensors on the point
-    tensor's device. Vertices are ascending, zero-based input row indices.
-    A death row filled with -1 represents an essential birth.
-    """
-
-    birth_vertices: Tensor
-    death_vertices: Tensor
-
-    def as_dict(self) -> dict[tuple[int, ...], tuple[int, ...] | None]:
-        """Copy to a Python lookup. A present key with value None is essential."""
-        return {
-            tuple(b): None if d[0] == -1 else tuple(d)
-            for b, d in zip(self.birth_vertices.tolist(), self.death_vertices.tolist())
-        }
-
-
-def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
-    ranks = ranks.long()
-    return torch.stack((filt.edge_i[ranks], filt.edge_j[ranks]), dim=1)
-
-
-# ---------------------------------------------------------------------------
-# giotto-ph C++ backend
-# ---------------------------------------------------------------------------
-
-# giotto-ph 0.2.4 builds a tetrahedron index table even for triangle-free
-# graphs. This is the largest n for which C(n, 4) fits in signed int64.
-_H2_VERTICES = 121_977
-
-
-def _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device):
-    """H1 (+H2) via giotto-ph C++ lockfree reduction engine.
-
-    Edges are collapsed on CUDA if possible, then passed to
-    ``gph.ripser_parallel`` as a COO sparse distance matrix.
-
-    The C++ reduction runs on one thread. With giotto-ph 0.2.4, 8 or more
-    threads occasionally lose intervals on large sparse inputs.
-    """
-    graph = None
-    if filt.edge_i.is_cuda:
-        from flash_ph.kernels.collapse import collapse_edges
-
-        with torch.cuda.device(filt.edge_i.device):
-            graph = collapse_edges(filt)
-    collapsed = graph is not None
-    return _giotto_diagrams(
-        *(graph if collapsed else (filt.edge_i, filt.edge_j, filt.edge_dist)),
-        n, max_dim, max_edge_length, device, collapse=not collapsed,
-    )
-
-
-def _giotto_diagrams(
-    edge_i, edge_j, dist, n, max_dim, max_edge_length, device, *, collapse,
-):
-    # Isolated vertices only affect H0. Dropping them keeps indices small.
-    touched = torch.zeros(n, dtype=torch.bool, device=edge_i.device)
-    touched[edge_i] = True
-    touched[edge_j] = True
-    label = touched.cumsum(0) - 1
-    edge_i, edge_j, n = label[edge_i], label[edge_j], max(1, int(touched.sum()))
-
-    # COO upper-triangle sparse distance matrix
-    row = edge_i.cpu().numpy().astype(np.int64)
-    col = edge_j.cpu().numpy().astype(np.int64)
-    dist = dist.cpu().numpy()
-
-    if max_dim == 2 and n > _H2_VERTICES and device.type == "cpu":
-        return _block_diagrams(row, col, dist, n, max_edge_length, device, collapse)
-    return _batch(row, col, dist, n, max_dim, max_edge_length, device, collapse)
-
-
-def _block_diagrams(row, col, dist, n, cutoff, device, collapse):
-    """Combine positive-dimensional bars. The caller sorts across batches."""
-    from flash_ph._cpu_blocks import batches
-
-    parts = [[], []]
-    for i, j, lengths, size in batches(row, col, dist, n, _H2_VERTICES):
-        if size > _H2_VERTICES:
-            # A nontrivial biconnected block with E = V is a single cycle.
-            # Above three vertices it creates one essential H1 class.
-            if len(i) != size or size <= 3:
-                raise OverflowError(
-                    f"A biconnected block has {size} vertices, exceeding the "
-                    f"giotto-ph H2 limit of {_H2_VERTICES}. Please set a smaller cutoff."
-                )
-            parts[0].append(torch.tensor([[lengths.max(), torch.inf]],
-                                         dtype=torch.float32, device=device))
-            continue
-        diagrams = _batch(i, j, lengths, size, 2, cutoff, device, collapse)
-        for group, bars in zip(parts, diagrams):
-            group.append(bars)
-    return [torch.cat(group) if group else torch.empty((0, 2), dtype=torch.float32, device=device)
-            for group in parts]
-
-
-def _batch(row, col, dist, n, max_dim, max_edge_length, device, collapse):
-    """A single sparse giotto-ph call on local vertex IDs."""
-    from gph import ripser_parallel
-    import scipy.sparse
-
-    # Zero diagonal (vertex birth = 0)
-    diag = np.arange(n, dtype=np.int64)
-    row = np.concatenate([row, diag])
-    col = np.concatenate([col, diag])
-    dist = np.concatenate([dist, np.zeros(n, dtype=np.float32)])
-
-    dm = scipy.sparse.coo_matrix((dist, (row, col)), shape=(n, n))
-    # Every edge is already below the cutoff. Rounding the cutoff like the
-    # lengths keeps those that round up past it.
-    result = ripser_parallel(
-        dm, maxdim=max_dim, thresh=torch.tensor(max_edge_length, dtype=torch.float32).item(),
-        metric="precomputed", collapse_edges=collapse, n_threads=1,
-    )
-
-    diagrams = []
-    for d in range(1, max_dim + 1):
-        dgm_np = result["dgms"][d]
-        if len(dgm_np) > 0:
-            t = torch.from_numpy(dgm_np).float().to(device)
-        else:
-            t = torch.empty(0, 2, dtype=torch.float32, device=device)
-        diagrams.append(t)
-    return diagrams  # [H1] or [H1, H2]
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def _validate_dim(max_dim) -> int:
     if max_dim not in (0, 1, 2):
@@ -270,7 +135,7 @@ def rips_persistence(
         h0 = _h0_diagram(dist[spanning_forest(edge_i, edge_j, n)], n)
         if max_dim == 0:
             return [h0]
-        diagrams = _giotto_diagrams(
+        diagrams = giotto.from_edges(
             edge_i, edge_j, dist, n, max_dim, max_edge_length, device, collapse=True,
         )
         return [h0] + [_sort_diagram(diag) for diag in diagrams]
@@ -281,12 +146,12 @@ def rips_persistence(
 
     # Apply the same public ordering to all higher-dimensional backends.
     if device.type == "cuda" and backend == "gpu":
-        from flash_ph.gpu_pairs import higher
+        from flash_ph.gpu_pairs import higher_intervals
 
         with torch.cuda.device(device):
-            diagrams = higher(filt, max_dim, mst_idx, intervals=True)
+            diagrams = higher_intervals(filt, max_dim, mst_idx)
     else:
-        diagrams = _rips_h1h2_giotto(filt, n, max_dim, max_edge_length, device)
+        diagrams = giotto.from_filtration(filt, n, max_dim, max_edge_length, device)
     return [h0] + [_sort_diagram(diag) for diag in diagrams]
 
 
@@ -334,7 +199,7 @@ def cech_persistence(
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")
     from flash_ph.cech import Cech
-    from flash_ph.h1 import diagrams
+    from flash_ph.automatic import diagrams
 
     # Repeated points meet at radius 0, also if this square underflows.
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
@@ -377,13 +242,13 @@ def rips_persistence_pairs(
     births = torch.arange(filt.n, dtype=torch.int32, device=device)
     result = [SimplexPairs(births[:, None], torch.from_numpy(deaths).to(device))]
     if max_dim >= 1:
-        from flash_ph.reduce_h1_gpu import h1_simplex_pairs
+        from flash_ph.cpu_h1_pairs import h1_simplex_pairs
 
         result.append(h1_simplex_pairs(filt, mst_idx))
     if max_dim == 2:
-        from flash_ph.decomposition import _h2_pairs
+        from flash_ph.cpu_reduction import h2_pairs
 
-        result.append(_h2_pairs(filt, result[1]))
+        result.append(h2_pairs(filt, result[1]))
     return result
 
 
@@ -413,16 +278,16 @@ def rips_apparent_pairs(
         _edge_vertices(filt, ranks[apparent]),
     )]
     if max_dim and device.type == "cuda":
-        from flash_ph.gpu_pairs import higher
+        from flash_ph.gpu_pairs import higher_apparent_pairs
 
         with torch.cuda.device(device):
-            return result + higher(filt, max_dim)
+            return result + higher_apparent_pairs(filt, max_dim)
     if max_dim >= 1:
-        from flash_ph.reduce_h1_gpu import _h1_apparent_pairs
+        from flash_ph.cpu_h1_pairs import h1_apparent_pairs
 
-        result.append(_h1_apparent_pairs(filt))
+        result.append(h1_apparent_pairs(filt))
     if max_dim == 2:
-        from flash_ph.decomposition import _h2_pairs
+        from flash_ph.cpu_reduction import h2_pairs
 
-        result.append(_h2_pairs(filt))
+        result.append(h2_pairs(filt))
     return result
