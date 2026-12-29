@@ -718,8 +718,12 @@ global forest.
 
 Blocks are packed whole, copying articulation vertices to keep different
 blocks disjoint. Each batch fits the backend limit. A single oversized cycle
-contributes one essential H1 bar born at its last edge. Other oversized blocks
-raise an explicit overflow error.
+contributes one essential H1 bar born at its last edge. For other oversized
+blocks, orient the edges by degree and break ties by vertex index. A triangle
+exists exactly when a vertex has two forward neighbours joined by an edge.
+If there is none, every prefix is a graph. Each edge rejected by Kruskal
+starts an essential H1 class and H2 stays empty. Oversized blocks containing
+triangles still raise an explicit overflow error.
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 Automatic diagrams only hold what the GPU leaves of the matrices of births and

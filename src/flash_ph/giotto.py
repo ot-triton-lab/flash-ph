@@ -58,20 +58,30 @@ def from_edges(
 
 def _block_diagrams(row, col, dist, n, cutoff, device, collapse):
     """Combine positive-dimensional bars. The caller sorts across batches."""
-    from flash_ph._cpu_blocks import batches
+    from flash_ph._cpu_blocks import _has_triangle, batches
+    from flash_ph._numba_utils import _spanning_forest
 
     parts = [[], []]
     for i, j, lengths, size in batches(row, col, dist, n, _H2_VERTICES):
         if size > _H2_VERTICES:
             # A nontrivial biconnected block with E = V is a single cycle.
             # Above three vertices it creates one essential H1 class.
-            if len(i) != size or size <= 3:
+            if len(i) == size and size > 3:
+                parts[0].append(torch.tensor([[lengths.max(), torch.inf]],
+                                             dtype=torch.float32, device=device))
+                continue
+            if _has_triangle(i, j, size):
                 raise OverflowError(
                     f"A biconnected block has {size} vertices, exceeding the "
                     f"giotto-ph H2 limit of {_H2_VERTICES}. Please set a smaller cutoff."
                 )
-            parts[0].append(torch.tensor([[lengths.max(), torch.inf]],
-                                         dtype=torch.float32, device=device))
+            # Every prefix is a graph. Each edge outside a minimum spanning
+            # forest starts an essential H1 class, and H2 is always empty.
+            # batches() preserves the original filtration order within a block.
+            births = np.ones(len(i), dtype=np.bool_)
+            births[_spanning_forest(i, j, size)] = False
+            times = torch.from_numpy(lengths[births])
+            parts[0].append(torch.stack((times, torch.full_like(times, torch.inf)), 1))
             continue
         diagrams = _batch(i, j, lengths, size, 2, cutoff, device, collapse)
         for group, bars in zip(parts, diagrams):

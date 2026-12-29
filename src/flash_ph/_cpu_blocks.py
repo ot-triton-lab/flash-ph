@@ -101,3 +101,37 @@ def batches(row, col, values, n, limit):
         end = int(ends[block[stop - 1]])
         yield i[begin:end] - start, j[begin:end] - start, values[order[begin:end]], stop - start
         start, begin = stop, end
+
+
+@njit(cache=True)
+def _has_triangle(row, col, n):
+    """Orient by (degree, vertex ID) and check the two forward edges of each wedge."""
+    degree = np.zeros(n, dtype=np.int32)
+    for e in range(len(row)):
+        degree[row[e]] += 1
+        degree[col[e]] += 1
+    head = np.full(n, -1, dtype=np.int32)
+    link = np.empty(len(row), dtype=np.int32)
+    dest = np.empty(len(row), dtype=np.int32)
+    for e in range(len(row)):
+        a, b = row[e], col[e]
+        if degree[a] > degree[b] or (degree[a] == degree[b] and a > b):
+            a, b = b, a
+        link[e], dest[e] = head[a], b
+        head[a] = e
+    # In each triangle the minimum vertex has both others as out-neighbours.
+    mark = np.full(n, -1, dtype=np.int32)
+    for u in range(n):
+        i = head[u]
+        while i >= 0:
+            mark[dest[i]] = u
+            i = link[i]
+        i = head[u]
+        while i >= 0:
+            j = head[dest[i]]
+            while j >= 0:
+                if mark[dest[j]] == u:
+                    return True
+                j = link[j]
+            i = link[i]
+    return False

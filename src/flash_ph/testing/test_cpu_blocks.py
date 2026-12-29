@@ -102,3 +102,36 @@ def test_two_octahedra_sharing_one_vertex(monkeypatch):
     assert all(torch.equal(a, b) for a, b in zip((h0, h1, h2), expected))
     assert h0[:, 1].isinf().sum() == 1 and not len(h1)
     assert h2[:, 1].tolist() == [2., inf]
+
+
+def test_oversized_triangle_free_ladder():
+    n = (giotto._H2_VERTICES + 1) // 2
+    x = torch.cartesian_prod(torch.arange(n).float(), torch.arange(2).float())
+    h0, h1, h2 = rips_persistence(x, 1.125, 2)
+    assert h0[:, 1].isinf().sum() == 1 and len(h2) == 0
+    assert h1.shape == (n - 1, 2) and (h1[:, 0] == 1).all() and h1[:, 1].isinf().all()
+
+
+def test_weighted_ladder_birth_order(monkeypatch):
+    x = torch.cartesian_prod(torch.tensor([0., .91, 1.95, 3., 4.1]), torch.arange(2).float())
+    x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(7))]
+    direct = rips_persistence(x, 1.125, 2)
+    monkeypatch.setattr(giotto, "_H2_VERTICES", 5)
+    split = rips_persistence(x, 1.125, 2)
+    assert len(direct[1]) == 4 and len(direct[2]) == 0
+    assert all(torch.equal(a, b) for a, b in zip(direct, split))
+    with pytest.raises(OverflowError, match="biconnected"):
+        rips_persistence(x, 1.6, 2)
+
+
+def test_large_ladder_and_small_octahedron_share_a_vertex(monkeypatch):
+    # The ladder can use Kruskal while giotto-ph handles the octahedron.
+    vertices = torch.cat((torch.eye(3), -torch.eye(3))) - torch.eye(3)[0]
+    x = torch.zeros(15, 5)
+    x[:10, :2] = 1.2 * torch.cartesian_prod(torch.arange(5), torch.arange(2))
+    x[10:, 2:] = vertices[1:]
+    direct = rips_persistence(x, 1.5, 2)
+    monkeypatch.setattr(giotto, "_H2_VERTICES", 6)
+    split = rips_persistence(x, 1.5, 2)
+    assert len(direct[1]) == 4 and len(direct[2]) == 1
+    assert all(torch.equal(a, b) for a, b in zip(direct, split))
