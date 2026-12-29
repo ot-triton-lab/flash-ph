@@ -222,11 +222,16 @@ def test_late_search_keeps_neighbours(monkeypatch, force, settled):
         return planner.InitialGraph(2., x.new_empty((0, 2), dtype=torch.int32),
                                     x.new_empty(0, dtype=torch.float64), lengths, None)
 
+    real_settled = h2._settled
+
     def check(late, g, limit):
         assert isinstance(g, stream.CompactGraph)
         assert len(g.length) == 28 * 27 // 2
         assert len(g.near) == int(g.ptr[-1]) == 2 * len(g.length)
         seen.append(limit)
+        # Run the real late search on the retained state, then exercise
+        # both the early exit and one more graph build.
+        assert real_settled(late, g, limit)
         return settled
 
     monkeypatch.setattr(planner, "initial_graph", initial)
@@ -242,3 +247,11 @@ def test_wide_root_indices_in_projection(monkeypatch, force):
     eye = torch.eye(3, device="cuda")
     x = torch.cat((eye, -eye))
     assert bars(rips_persistence(x, math.inf, 2)) == full_complex("rips", x, max_dim=2)
+
+
+@cuda
+def test_overwide_link_rejected_before_scan(force, monkeypatch):
+    x = cloud("sphere", 72, 3, 8)
+    monkeypatch.setattr(graph, "_WIDTHS", (32,))
+    with pytest.raises(MemoryError, match="close to each other"):
+        planner.build_h2_graph(Rips, x, math.inf)

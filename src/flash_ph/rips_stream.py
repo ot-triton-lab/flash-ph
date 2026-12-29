@@ -93,8 +93,11 @@ def build(tiles: edges.Tiles, points: Tensor,
         kernels.compact_rows[(triton.cdiv(len(keys), 256),)](
             keys, ptr, endpoints, near, near_rank, choice, part.start, len(keys), BLOCK=256)
         del keys
-    # An orientation with size 32768 needs a 17th bit. Keep the wide array
-    # when necessary, even if only one of the two ends has a long list.
+    if degree > graph._WIDTHS[-1] and end and (int(choice[:end].max()) >> 1) > graph._WIDTHS[-1]:
+        # Check the smaller earlier list of each real edge before spending
+        # time on batches that precede an unsupported link.
+        raise MemoryError("Too many points are close to each other for an exact link search")
+    # With at most 32768 neighbours the largest earlier count is 32767.
     if degree <= 32768:
         choice = choice.short()
     return CompactGraph(points, values[:end], endpoints, order, ptr, vertex, rank, near,
