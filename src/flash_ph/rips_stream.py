@@ -161,9 +161,12 @@ class HostForest(NamedTuple):
         return PackedTree(low, high)
 
 
-def _trials(rows: int, initial: int, best: int) -> int:
-    """Estimate work in units of one star plus one insertion per exception."""
-    if 4 * (initial - best) <= rows + initial:
+def _trials(rows: int, initial: int, best: int, probes: int) -> int:
+    """Skip extra probes on nearly covered links and when few pay off."""
+    # A probe checks one neighbourhood. An insertion also needs the
+    # components of its attachment. Allow up to two probes per insertion saved.
+    saved = initial - best
+    if 4 * saved <= rows + initial or 2 * saved <= probes:
         return 1
     # Try longer only when the first eight candidates remove most exceptions.
     return 4 * _ROOT_TRIALS if 8 * best < initial else _ROOT_TRIALS
@@ -179,7 +182,7 @@ def _root_trials(g: CompactGraph) -> int:
     if not len(rows):
         return 1
     width = triton.next_power_of_2(max(32, int(rows[:, 3].max())))
-    counts = rows.new_empty((len(rows), 2))
+    counts = rows.new_empty((len(rows), 3))
     rips_h2.sample_roots[(len(rows),)](
         rows, g.near, g.near_rank, g.length, *g.lookup(), counts,
         WIDTH=width, TRIALS=_ROOT_TRIALS, num_warps=min(32, max(1, width // 128)))

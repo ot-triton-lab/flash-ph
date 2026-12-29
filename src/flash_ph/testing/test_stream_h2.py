@@ -258,11 +258,12 @@ def test_overwide_link_rejected_before_scan(force, monkeypatch):
 
 
 def test_root_trial_cost():
-    assert stream._trials(100, 0, 0) == 1       # first stars cover every link
-    assert stream._trials(100, 6, 0) == 1       # few insertions to save
-    assert stream._trials(100, 1000, 950) == 1  # alternatives rarely help
-    assert stream._trials(100, 500, 160) == 8
-    assert stream._trials(100, 500, 10) == 32
+    assert stream._trials(100, 0, 0, 0) == 1     # first stars cover every link
+    assert stream._trials(100, 6, 0, 6) == 1     # few insertions to save
+    assert stream._trials(100, 1000, 950, 700) == 1  # alternatives rarely help
+    assert stream._trials(100, 100, 40, 340) == 1  # too many probes per saving
+    assert stream._trials(100, 500, 160, 300) == 8
+    assert stream._trials(100, 500, 10, 100) == 32
 
 
 @cuda
@@ -318,8 +319,16 @@ def test_root_probe_matches_search(force, monkeypatch):
     assert (left[2] <= left[1]).all()
     assert torch.equal(components[0], components[1])
     assert torch.equal(components[0], components[2])
-    expected = stream._trials(len(g.length), int(left[0].sum()), int(left[1].sum()))
-    assert stream._root_trials(g) == expected
+
+    def check(rows, initial, best, probes):
+        assert rows == len(g.length)
+        assert initial == int(left[0].sum()) and best == int(left[1].sum())
+        open_links = int((left[0] > 0).sum())
+        assert open_links <= probes <= 7 * open_links
+        return 8
+
+    monkeypatch.setattr(stream, "_trials", check)
+    assert stream._root_trials(g) == 8
 
 
 @cuda

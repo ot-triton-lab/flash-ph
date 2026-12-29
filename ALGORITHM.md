@@ -726,9 +726,10 @@ tables. The link search adds 20 bytes per edge for faces, roots and offsets.
 The streamed search tests up to eight candidate roots on at most 4,096
 evenly spaced positions in tile order. It skips positions without an edge.
 For $m$ sampled links let $A,B$ be the total numbers of vertices outside
-the first and best closed stars. A rough work estimate counts one star per
-link and one insertion per remaining vertex. If $4(A-B) \le m+A$, use one
-root candidate throughout the graph. Otherwise try up to eight, or up to
+the first and best closed stars. Use one candidate throughout the graph if
+$4(A-B) \le m+A$ or if the probe costs at least two extra candidate checks
+per insertion saved. Count the full probe budget for a link that runs out
+of candidates with uncovered vertices. Otherwise try up to eight, or up to
 32 when $8B<A$. These thresholds affect running time and memory use.
 
 For each edge, visit candidates by the same midpoint score as in Section 3.7.

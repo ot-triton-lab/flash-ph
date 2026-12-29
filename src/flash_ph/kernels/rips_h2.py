@@ -45,9 +45,9 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
     todo = member & (lane != pick) & ~edge
     count = tl.sum(todo.to(tl.int32), 0)
     initial = count
+    tried = 1
     if TRIALS > 1:
         available = member & (lane != pick)
-        tried = 1
         while (tried < TRIALS) & (count > 0):
             which, found, _ = least(score, lane, available, available)
             which = tl.where(found, which, 0)
@@ -77,7 +77,7 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
             second = tl.max(tl.where(member & (lane == pick), qv, -1), 0)
         tl.store(FACES + 2 * e, first)
         tl.store(FACES + 2 * e + 1, second)
-    return e, start, v, member, todo, initial, count
+    return e, start, v, member, todo, initial, count, tried
 
 
 @triton.jit
@@ -85,11 +85,13 @@ def sample_roots(ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bl
                  COUNTS, WIDTH: tl.constexpr, TRIALS: tl.constexpr):
     """Only count vertices outside the first and best stars. No forests or chords."""
     i = tl.program_id(0)
-    _, _, _, _, _, initial, best = _star(
+    _, _, _, _, _, initial, best, tried = _star(
         ROWS + 4 * i, tl.arange(0, WIDTH), NEAR, NEAR_RANK, LENGTH,
         TABLE, SIDES, PTR, NBR, RANK, blocks, steps, None, None, True, TRIALS)
-    tl.store(COUNTS + 2 * i, initial)
-    tl.store(COUNTS + 2 * i + 1, best)
+    tl.store(COUNTS + 3 * i, initial)
+    tl.store(COUNTS + 3 * i + 1, best)
+    # Charge the full budget if a small link runs out of candidates.
+    tl.store(COUNTS + 3 * i + 2, tried - 1)
 
 
 @triton.jit
@@ -107,7 +109,7 @@ def link_forest(
     """
     lane = tl.arange(0, WIDTH)
     row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
-    e, start, v, member, todo, _, count = _star(
+    e, start, v, member, todo, _, count, _ = _star(
         row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
         FACES, ROOT, LOOKUP, TRIALS)
     seen = member & ~todo
