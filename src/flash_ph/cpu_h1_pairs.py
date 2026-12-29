@@ -216,7 +216,7 @@ def _prepare_numba_state(
 ):
     """Initialize the Numba hash map and column pool with apparent pivots.
 
-    Returns numpy arrays ready for ``_general_cohomology_reduce_v2``.
+    Returns numpy arrays ready for ``reduce_columns``.
     """
     from flash_ph._numba_utils import (
         _prepopulate_apparent_pool, MAX_POOL_ENTRIES,
@@ -280,11 +280,9 @@ def _reduce_full(
     return_all_pairs=False,
 ):
     """Run full Numba reduction without budget monitoring."""
-    from flash_ph.cohomology_general import (
-        _general_cohomology_reduce_v2,
-    )
+    from flash_ph.cpu_cohomology import reduce_columns
     col_order = np.argsort(col_np)[::-1].copy()
-    pb, pd, eb, _, _, _ = _general_cohomology_reduce_v2(
+    pb, pd, eb, _, _, _ = reduce_columns(
         col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
         hm_keys, hm_vals, hm_cap,
         pool_data, piv_start, piv_length, pool_ptr, num_piv,

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph.cohomology_general import _general_cohomology_reduce_v2
+from flash_ph.cpu_cohomology import reduce_columns
 from flash_ph.kernels import triangle_kernel
 from flash_ph.rips import rips_filtration
 
@@ -41,8 +41,7 @@ def test_tetrahedron_budget(complete_graph):
 
 def test_chunk_outputs_do_not_retain_full_column_buffers():
     # Run the same code without JIT to inspect NumPy backing arrays directly.
-    reduce_chunk = getattr(_general_cohomology_reduce_v2, "py_func",
-                           _general_cohomology_reduce_v2)
+    reduce_chunk = getattr(reduce_columns, "py_func", reduce_columns)
     n = 1000
     order = np.array([901, 600, 110], dtype=np.intp)
     output = reduce_chunk(
