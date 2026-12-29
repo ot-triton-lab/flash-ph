@@ -739,8 +739,12 @@ so the same forest argument applies. Both H1 witness edges and H2 parents
 use the chosen root. The number of vertices still to insert cannot increase.
 The chords can change, so this gives no bound on the total record count.
 
-One batch handles at most $2^{21}$ candidate edges. A retry only reruns
-that batch. The GPU retains extra roots and chords, and copies exceptions
+One batch handles at most $2^{21}$ candidate edges. The temporary output
+holds at most $2^{24}$ triples (192 MiB) for multiple links. If a count
+exceeds that limit, the solver retries half the range before committing
+any offsets or copies. After a batch that uses at most a quarter of the
+limit it can double the range again. A single link can still need a larger
+buffer. The GPU retains extra roots and chords, and copies exceptions
 to pinned host memory on a transfer stream. Each record uses 17 bits for
 the vertex and 23 signed bits for its parent. If more than $2^{22}$ extra
 roots need complemented triangle IDs, the GPU widens the high byte to an

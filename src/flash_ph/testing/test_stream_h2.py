@@ -320,3 +320,33 @@ def test_root_probe_matches_search(force, monkeypatch):
     assert torch.equal(components[0], components[2])
     expected = stream._trials(len(g.length), int(left[0].sum()), int(left[1].sum()))
     assert stream._root_trials(g) == expected
+
+
+@cuda
+@pytest.mark.parametrize("trials", [1, 8])
+def test_subdivide_before_growing_output(force, monkeypatch, trials):
+    # A tiny capacity forces both subdivisions and indivisible link retries.
+    x = cloud("sphere", 22, 5, 8)
+    expected = full_complex("rips", x, max_dim=2)
+    monkeypatch.setattr(stream, "_BATCH_RECORDS", 2)
+    monkeypatch.setattr(stream, "_BATCH", 64)
+    monkeypatch.setattr(stream, "_root_trials", lambda _: trials)
+    real = stream._batch
+    failed, accepted = [], []
+
+    def trace(g, begin, faces, root, start, written, trials, end):
+        try:
+            out = real(g, begin, faces, root, start, written, trials, end)
+        except stream.TooMany:
+            failed.append((begin, end))
+            raise
+        assert begin == (accepted[-1][1] if accepted else 0)
+        assert written == sum(n for _, _, n in accepted)
+        if len(out) > stream._BATCH_RECORDS:
+            assert int((g.order[begin:end] < len(g.length)).sum()) == 1
+        accepted.append((begin, end, len(out)))
+        return out
+
+    monkeypatch.setattr(stream, "_batch", trace)
+    assert bars(rips_persistence(x, math.inf, 2)) == expected
+    assert failed and any(n > stream._BATCH_RECORDS for _, _, n in accepted)

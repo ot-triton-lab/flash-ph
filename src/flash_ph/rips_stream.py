@@ -15,7 +15,7 @@ import triton
 from flash_ph import edges, graph
 from flash_ph.geometry import CellSearch, EdgeSearch
 from flash_ph.kernels import rips_h2, tiles as kernels
-from flash_ph.late import emit
+from flash_ph.late import TooMany, emit
 
 # Vertices occupy 17 bits. The remaining 23 bits include the sign of a parent.
 MAX_POINTS = 1 << 17
@@ -27,6 +27,9 @@ _MAX_CHORDS = (1 << 31) - 1
 # Keep even a retry local to this many marked pairs.
 _BATCH = 1 << 21
 _INITIAL_RECORDS = 24
+# At most 192 MiB of output triples for a batch, unless just one link
+# needs more. Packing and the later H1 and H2 reductions use other buffers.
+_BATCH_RECORDS = 1 << 24
 _ROOT_SAMPLE = 4096
 _ROOT_TRIALS = 8
 
@@ -184,8 +187,8 @@ def _root_trials(g: CompactGraph) -> int:
 
 
 def _batch(g: CompactGraph, begin: int, faces: Tensor, root: Tensor, start: Tensor,
-           written: int, trials: int = 1) -> Tensor:
-    ranks = g.order[begin:begin + _BATCH]
+           written: int, trials: int = 1, end: int | None = None) -> Tensor:
+    ranks = g.order[begin:begin + _BATCH if end is None else end]
     rows = g.rows((ranks < len(g.length)).nonzero()[:, 0] + begin)
     if not len(rows):
         return root.new_empty((0, 3))
@@ -197,7 +200,10 @@ def _batch(g: CompactGraph, begin: int, faces: Tensor, root: Tensor, start: Tens
                 order, rows, g.near, g.near_rank, g.length, *g.lookup(),
                 faces, root, start, out, count, capacity, TRIALS=trials, **options)
 
-    tree = emit(launch, 3, root.device, max(1, _INITIAL_RECORDS * len(rows)))
+    capacity = min(_BATCH_RECORDS, max(1, _INITIAL_RECORDS * len(rows)))
+    # A single link is indivisible. Keep the ordinary emit limit for it.
+    most = _BATCH_RECORDS if len(rows) > 1 else (1 << 31) - 1
+    tree = emit(launch, 3, root.device, capacity, most=most)
     if written + len(tree) > _MAX_ROWS:
         raise MemoryError("Too many link records for 32-bit H2 offsets")
     if written:
@@ -218,8 +224,21 @@ def search(g: CompactGraph, ends: Tensor, size: int) -> CellSearch:
     transfer = torch.cuda.Stream(device=ends.device)
     blocks, extra, positions, chords = [], [], [], []
     written = 0
-    for begin in range(0, len(g.order), _BATCH):
-        tree = _batch(g, begin, faces, root, start, written, trials)
+    begin, batch = 0, _BATCH
+    while begin < len(g.order):
+        end = min(begin + batch, len(g.order))
+        try:
+            tree = _batch(g, begin, faces, root, start, written, trials, end)
+        except TooMany:
+            # No offsets have been shifted and nothing has been offloaded.
+            # The next launch overwrites the same faces, roots and ranges.
+            if end - begin == 1:
+                raise
+            batch = (end - begin) // 2
+            continue
+        begin = end
+        if len(tree) <= _BATCH_RECORDS // 4:
+            batch = min(2 * batch, _BATCH)
         if len(tree):
             edge, vertex, parent = tree.T
             at = ((edge >= 0) & (vertex == parent)).nonzero()[:, 0]
