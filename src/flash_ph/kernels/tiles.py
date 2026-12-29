@@ -64,6 +64,43 @@ def _store_bits(pair, BITS, COUNTS, SIZE, t):
 
 
 @triton.jit
+def tensor_pairs(
+    Q, BIAS, INV, TI, TJ, PAIRS, TOTAL, capacity, n, d,
+    BLOCK: tl.constexpr, K: tl.constexpr,
+):
+    """Keep possible edges of one block pair. Only nonempty blocks reserve space."""
+    t = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    i = tl.load(TI + t) * BLOCK + lane
+    j = tl.load(TJ + t) * BLOCK + lane
+    dot = tl.zeros((BLOCK, BLOCK), dtype=tl.int32)
+    for k in range(0, d, K):
+        axis = k + tl.arange(0, K)
+        a = tl.load(Q + i[:, None].to(tl.int64) * d + axis[None, :],
+                    (i[:, None] < n) & (axis[None, :] < d), 0)
+        b = tl.load(Q + j[:, None].to(tl.int64) * d + axis[None, :],
+                    (j[:, None] < n) & (axis[None, :] < d), 0)
+        dot = tl.dot(a, tl.trans(b), dot, out_dtype=tl.int32)
+
+    # Squared norms and quantization errors have already been folded into BIAS.
+    # INV is a power of two. Round the sum and twice the dot product the same way.
+    bi = tl.load(BIAS + i, i < n, 0.)
+    bj = tl.load(BIAS + j, j < n, 0.)
+    si = tl.load(INV + i, i < n, 0.)
+    sj = tl.load(INV + j, j < n, 0.)
+    bound = bi[:, None] * sj[None, :] + bj[None, :] * si[:, None]
+    keep = ((dot + dot).to(tl.float32) >= bound) & (i[:, None] < j[None, :]) & (j[None, :] < n)
+    rows = tl.sum(keep.to(tl.int32), 1)
+    count = tl.sum(rows, 0)
+    if count > 0:
+        start = tl.atomic_add(TOTAL, count.to(tl.int64), sem="relaxed")
+        offset = tl.cumsum(rows, 0) - rows
+        at = start + offset[:, None] + tl.cumsum(keep.to(tl.int32), 1) - 1
+        key = i[:, None].to(tl.int64) * n + j[None, :]
+        tl.store(PAIRS + at, key, keep & (at < capacity))
+
+
+@triton.jit
 def _squares(X, Y, i, j, m, n, d):
     """Squared lengths in coordinate order, as in pair_lengths. Disable FP fusion."""
     total = tl.zeros([32, 32], tl.float64)
