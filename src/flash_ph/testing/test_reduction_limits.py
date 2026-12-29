@@ -60,11 +60,11 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
 
 
 def test_cpu_simplex_pairs_have_no_triangle_limit(monkeypatch):
-    from flash_ph import reduce_h1_gpu, rips_persistence_pairs
+    from flash_ph import cpu_h1_pairs, rips_persistence_pairs
 
     limits = []
-    enumerate_ = reduce_h1_gpu.triangle_enumerate
-    monkeypatch.setattr(reduce_h1_gpu, "triangle_enumerate",
+    enumerate_ = cpu_h1_pairs.triangle_enumerate
+    monkeypatch.setattr(cpu_h1_pairs, "triangle_enumerate",
                         lambda *a, **k: limits.append(k["max_triangles"]) or enumerate_(*a, **k))
     # A 5-clique and a separate square with essential H1.
     x = torch.tensor([[0., 0.]] * 5 + [[4., 0.], [5., 0.], [4., 1.], [5., 1.]])

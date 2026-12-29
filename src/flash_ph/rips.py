@@ -61,6 +61,11 @@ class RipsFiltration(NamedTuple):
     n: int                # number of original points
 
 
+def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
+    ranks = ranks.long()
+    return torch.stack((filt.edge_i[ranks], filt.edge_j[ranks]), dim=1)
+
+
 def _filtration_order(dist: Tensor, edge_i: Tensor, edge_j: Tensor) -> Tensor:
     """Permutation that sorts edges by length, then by colex index."""
     dist, order = dist.sort(stable=True)

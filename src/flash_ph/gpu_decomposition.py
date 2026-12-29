@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from flash_ph.decomposition import RipsDecomposition
+from flash_ph._results import RipsDecomposition
 from flash_ph.gpu_pairs import Boundaries
 from flash_ph.gpu_reduction import reduce_with_basis
 from flash_ph.kernels.links import Links

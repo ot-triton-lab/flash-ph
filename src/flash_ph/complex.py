@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from flash_ph._results import RipsDecomposition, SimplexPairs
 from flash_ph.persistence import (
-    SimplexPairs, _prepare_rips_points, rips_apparent_pairs, rips_persistence,
+    _prepare_rips_points, rips_apparent_pairs, rips_persistence,
     rips_persistence_pairs,
 )
-from flash_ph.decomposition import RipsDecomposition, rips_decomposition
+from flash_ph.decomposition import rips_decomposition
 from flash_ph.rips import _validate_cutoff
 
 
