@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from flash_ph import rips_persistence
-from flash_ph.rips import _cpu_edge_enumerate
+from flash_ph.rips import _cpu_edge_enumerate, _scan_order
 
 
 @pytest.mark.parametrize("n", [23, 256, 731])
@@ -43,3 +43,79 @@ def test_cpu_diagrams_do_not_need_adjacency(monkeypatch):
     monkeypatch.setattr(rips, "_build_vertex_csr", unexpected)
     x = torch.cat((torch.eye(3), -torch.eye(3)))
     assert rips_persistence(x, math.inf, 2)[2].tolist() == [[float(np.float32(math.sqrt(2))), 2.0]]
+
+
+def _perimeter(s):
+    """Lattice points of a square's boundary, in order. Each has two at distance 1."""
+    t = torch.arange(s, dtype=torch.float32)
+    z, h = torch.zeros_like(t), torch.full_like(t, s)
+    return torch.cat([torch.stack(side, 1) for side in ((t, z), (h, t), (h - t, h), (z, h - t))])
+
+
+def _brute_force(x, cutoff):
+    i, j = np.triu_indices(len(x), 1)
+    square = np.zeros(len(i))
+    for axis in x.double().numpy().T:
+        square += (axis[i] - axis[j]) ** 2
+    lengths = np.sqrt(square)
+    keep = lengths < cutoff
+    return i[keep], j[keep], lengths[keep].astype(np.float32)
+
+
+def test_square_perimeter_scans_few_pairs():
+    # Both axes put a quarter of the points at each end of the square.
+    x = _perimeter(4096)
+    _, key, window = _scan_order(x.double().numpy(), 1.125)
+    assert (np.diff(key) >= 0).all()
+    scanned = np.searchsorted(key, key + window, side="right") - np.arange(1, len(key) + 1)
+    assert scanned.sum() < 10 * len(x)
+    i, j, d = _cpu_edge_enumerate(x, len(x), 1.125)
+    assert len(i) == len(x) and (d == 1).all()
+    assert (((j - i) == 1) | ((j - i) == len(x) - 1)).all()
+
+
+def test_even_clouds_keep_the_widest_axis():
+    x = torch.rand(2048, 16, generator=torch.Generator().manual_seed(0)).double().numpy()
+    x[:, 5] *= 2
+    index, key, window = _scan_order(x, 0.1)
+    assert window == 0.1
+    np.testing.assert_array_equal(key, np.sort(x[:, 5]))
+    np.testing.assert_array_equal(key, x[index, 5])
+
+
+@pytest.mark.parametrize("scale, offset", [
+    (1.0, 0.0), (1.0, 2.0 ** 23), (2.0 ** -140, 0.0), (2.0 ** 119, 0.0),
+])
+@pytest.mark.parametrize("flip", [False, True])
+def test_diagonal_scans_match_brute_force(scale, offset, flip):
+    rng = np.random.default_rng(3)
+    x = _perimeter(150)
+    x = torch.cat((x, x[::7]))[torch.from_numpy(rng.permutation(len(x) + len(x[::7])))]
+    x = torch.cat((x, torch.zeros(len(x), 1)), 1)  # a third axis without extent
+    if flip:
+        x[:, 0] *= -1
+    x = x * scale + offset
+    _, _, window = _scan_order(x.double().numpy(), 1.125 * scale)
+    assert window > 1.125 * scale  # a diagonal
+    for step in (1.0, math.sqrt(2.0), 2.0, 5.0):
+        for cutoff in (math.nextafter(step, 0.0), step, math.nextafter(step, math.inf)):
+            found = _cpu_edge_enumerate(x, len(x), cutoff * scale)
+            for a, b in zip(found, _brute_force(x, cutoff * scale)):
+                np.testing.assert_array_equal(a.numpy(), b)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_triangles_leave_one_projection(sign):
+    # The sides are normal to both axes and to one diagonal.
+    t = torch.arange(400, dtype=torch.float32)
+    z = torch.zeros_like(t)
+    x = torch.cat([torch.stack(side, 1) for side in ((t, z), (z, t), (t, 400 - t))])
+    x[:, 1] *= sign
+    a, b = x.double().numpy().T
+    _, key, _ = _scan_order(x.double().numpy(), 1.125)
+    # The projection may have either sign, depending on which axis is wider.
+    expected = np.sort(a - sign * b)
+    assert np.array_equal(key, expected) or np.array_equal(key, np.sort(-expected))
+    for cutoff in (1.0, 1.125, 1.5):
+        for u, v in zip(_cpu_edge_enumerate(x, len(x), cutoff), _brute_force(x, cutoff)):
+            np.testing.assert_array_equal(u.numpy(), v)

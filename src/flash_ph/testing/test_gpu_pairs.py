@@ -62,8 +62,8 @@ def test_gpu_identity_and_interval_parity(device, dim, monkeypatch):
         f = rips_filtration(points.to(device), threshold)
         mst = spanning_forest(f.edge_i, f.edge_j, f.n)
         full = gpu.persistence_pairs(f, dim)
-        subset = gpu.higher(f, dim)
-        intervals = gpu.higher(f, dim, mst, intervals=True)
+        subset = gpu.higher_apparent_pairs(f, dim)
+        intervals = gpu.higher_intervals(f, dim, mst)
         for tables, expected in ((full, pairs), (subset, apparent[1:])):
             for table, lookup in zip(tables, expected):
                 assert table.as_dict() == lookup
@@ -98,10 +98,10 @@ def test_gpu_dense_shortcut(device, monkeypatch):
     # allocating a cubic table. A square still has an essential H1 bar.
     monkeypatch.setattr(gpu.Links, "materialize", unexpected)
     mst = torch.arange(n - 1, device=device)
-    assert all(not len(d) for d in gpu.higher(f, 2, mst, intervals=True))
+    assert all(not len(d) for d in gpu.higher_intervals(f, 2, mst))
     square = torch.tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.]], device=device)
     f = rips_filtration(square, 1.1)
-    diagrams = gpu.higher(f, 2, mst[:3], intervals=True)
+    diagrams = gpu.higher_intervals(f, 2, mst[:3])
     assert diagrams[0].tolist() == [[1., float("inf")]]
     assert diagrams[1].shape == (0, 2)
 
@@ -132,8 +132,8 @@ def test_gpu_public_dispatch(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("unexpected CPU fallback")
 
-    monkeypatch.setattr("flash_ph.persistence._rips_h1h2_giotto", unexpected)
-    monkeypatch.setattr("flash_ph.decomposition._cliques", unexpected)
+    monkeypatch.setattr("flash_ph.giotto.from_filtration", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_reduction._cliques", unexpected)
     monkeypatch.setattr("flash_ph.rips_h1.rips_h1", unexpected)
     points = torch.cat([torch.eye(3), -torch.eye(3)]).cuda()
     obj = RipsComplex(points, 1.5)
@@ -314,7 +314,7 @@ def test_diagrams_skip_triangle_table(device, width, monkeypatch):
         diam = dict(zip(order, values))
         f = rips_filtration(pts.to(device), cutoff)
         mst = spanning_forest(f.edge_i, f.edge_j, f.n)
-        actual = gpu.higher(f, 2, mst, intervals=True)
+        actual = gpu.higher_intervals(f, 2, mst)
         for bars, pairs in zip(actual, expected[1:]):
             ref = [(diam[b], diam.get(d, float("inf"))) for b, d in pairs.items()
                    if d is None or diam[b] < diam[d]]

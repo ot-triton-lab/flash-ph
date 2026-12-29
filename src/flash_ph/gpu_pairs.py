@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import torch
+from torch import Tensor
 
 from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS
+from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import forest_death_ranks, spanning_forest
 from flash_ph.gpu_reduction import reduce_pairs, reduced_batches
 from flash_ph.kernels.implicit import apparent_tets
 from flash_ph.kernels.link_components import component_batches
 from flash_ph.kernels.links import Links
-from flash_ph.persistence import SimplexPairs, _edge_vertices
-from flash_ph.rips import RipsFiltration
+from flash_ph.rips import RipsFiltration, _edge_vertices
 
 _BATCH = 65_536
 
@@ -120,17 +121,9 @@ def _tet_batches(tets, first, witness, earliest):
     yield from component_batches(tets, witness, limit, int(earliest), _BATCH)
 
 
-def _solve(b, dim, births, first, batches, boundary, intervals=False):
+def _solve(b, dim, births, first, batches, boundary):
     unknown = torch.where(births & (first < 0))[0]
     missing = reduce_pairs(first, unknown, batches(unknown), boundary)
-    if intervals:
-        # The dense H2 variant also permits replay against a supplied table.
-        birth_edge, death_edge = unknown, missing >> 32
-        if dim == 2:
-            birth_edge = b.tri[unknown] >> 32
-            finite = death_edge >= 0
-            death_edge[finite] = b.tri[death_edge[finite]] >> 32
-        return _edge_intervals(b.filt.edge_dist, birth_edge, death_edge), missing
     rows = torch.where(births)[0]
     deaths = first[rows].long()
     deaths |= rows << 32
@@ -141,7 +134,9 @@ def _solve(b, dim, births, first, batches, boundary, intervals=False):
 def _h1_intervals(b, mst, first, batches):
     births = torch.ones_like(first, dtype=torch.bool)
     births[mst] = False
-    return _solve(b, 1, births, first, lambda _: batches, b.triangles, intervals=True)
+    unknown = torch.where(births & (first < 0))[0]
+    missing = reduce_pairs(first, unknown, batches, b.triangles)
+    return _edge_intervals(b.filt.edge_dist, unknown, missing >> 32), missing
 
 
 def _compact(tri):
@@ -223,31 +218,43 @@ def _stream_intervals(b, links, mst, first):
     return [h1, _edge_intervals(b.filt.edge_dist, rows >> 16, deaths)]
 
 
-def higher(filt, max_dim, mst=None, *, intervals=False):
-    """Without an MST only the apparent pairs are requested."""
-    b = Boundaries(filt)
-    links = Links(filt)
-    if intervals:
-        first = links.first()
-        if max_dim == 2:
-            return _stream_intervals(b, links, mst, first)
-        h1, _ = _h1_intervals(b, mst, first, links.residuals(first, _BATCH))
-        return [h1]
+def higher_intervals(filt: RipsFiltration, max_dim: int, mst: Tensor) -> list[Tensor]:
+    """Stream positive-dimensional intervals without simplex identity tables."""
+    b, links = Boundaries(filt), Links(filt)
+    first = links.first()
     if max_dim == 2:
-        ptr, b.tri = links.materialize()
-        nonempty = torch.where(ptr[1:] > ptr[:-1])[0]
-        first = torch.full_like(filt.edge_i, -1)
-        first[nonempty] = b.tri[ptr[nonempty]].int()
-        tets = Links(filt, ptr, b.tri)
-        witness = tets.first()
+        return _stream_intervals(b, links, mst, first)
+    h1, _ = _h1_intervals(b, mst, first, links.residuals(first, _BATCH))
+    return [h1]
+
+
+def _triangle_links(b: Boundaries, links: Links):
+    """Index all triangles once for H2 queries that require simplex identities."""
+    ptr, b.tri = links.materialize()
+    nonempty = torch.where(ptr[1:] > ptr[:-1])[0]
+    first = torch.full_like(b.filt.edge_i, -1)
+    implicit = ptr[nonempty]
+    first[nonempty] = b.tri[implicit].int()
+    tets = Links(b.filt, ptr, b.tri)
+    return first, tets, tets.first(), implicit
+
+
+def higher_apparent_pairs(filt: RipsFiltration, max_dim: int) -> list[SimplexPairs]:
+    """First cofacets suffice. No forest or column reduction is needed."""
+    b, links = Boundaries(filt), Links(filt)
+    if max_dim == 1:
+        return [_apparent(b, 1, links.first())]
+    first, _, witness, _ = _triangle_links(b, links)
+    return [_apparent(b, 1, first), _apparent(b, 2, witness)]
+
+
+def _higher_pairs(filt: RipsFiltration, max_dim: int, mst: Tensor) -> list[SimplexPairs]:
+    """Recover all simplex identities, including zero-length pairs."""
+    b, links = Boundaries(filt), Links(filt)
+    if max_dim == 2:
+        first, tets, witness, implicit = _triangle_links(b, links)
     else:
         first = links.first()
-
-    if mst is None:
-        result = [_apparent(b, 1, first)]
-        if max_dim == 2:
-            result.append(_apparent(b, 2, witness))
-        return result
 
     births = torch.ones_like(first, dtype=torch.bool)
     births[mst] = False
@@ -265,7 +272,7 @@ def higher(filt, max_dim, mst=None, *, intervals=False):
     result = [h1]
     if max_dim == 2:
         births = torch.ones_like(witness, dtype=torch.bool)
-        births[ptr[nonempty]] = False  # implicit H1 deaths
+        births[implicit] = False  # implicit H1 deaths
         births[torch.searchsorted(b.tri, missing[missing >= 0])] = False
 
         def tetrahedra(unknown):
@@ -285,5 +292,5 @@ def persistence_pairs(filt, max_dim):
     edges[finite] = _edge_vertices(filt, deaths[finite])
     result = [SimplexPairs(vertices[:, None], edges)]
     if max_dim:
-        result.extend(higher(filt, max_dim, mst))
+        result.extend(_higher_pairs(filt, max_dim, mst))
     return result

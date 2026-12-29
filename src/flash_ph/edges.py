@@ -1,7 +1,7 @@
 """Pairs of points below a cutoff on CUDA, the edges of Rips and Čech filtrations.
 
-Boxes around blocks of 32 points rule out most tiles of 32 x 32 pairs. One
-float32 pass over the others marks every pair that may be an edge. Float64 sums
+Boxes around blocks of points rule out distant pairs. Float32 differences or
+INT8 dot products mark every pair that may be an edge. Float64 sums
 over the marked pairs decide and give the lengths. For dense graphs of moderate
 size, ``length_matrix`` computes all lengths at once.
 """
@@ -25,6 +25,8 @@ ALL_TILES = 1 << 15
 _MAX_TILES = 1 << 20
 # Marked pairs near the cutoff that may be listed before float64 decides.
 _MAX_UNCLEAR = 1 << 24
+# Quantization and setting up the Tensor Core search pay off on large clouds.
+_TENSOR_POINTS = 8192
 # Points in a matrix of all lengths, and axes its error bound is proved for.
 MATRIX_POINTS = 1 << 15
 _MATRIX_AXES = 10_000
@@ -155,6 +157,110 @@ def screened(points: Tensor, cutoff: float) -> tuple[Tensor, float, float]:
     return x * 2.0 ** exponent, *_screen(cutoff * 2.0 ** exponent, points.shape[1])
 
 
+def _box_pairs(low: Tensor, high: Tensor, above: float):
+    """Pairs of blocks whose bounding boxes are close enough."""
+    d, blocks = low.shape
+    unused = low.new_zeros(1, dtype=torch.int64)
+
+    def launch(grid, i, j, *out):
+        kernels.tile_bits[grid](
+            low, high, i, j, *out, unused, blocks, d, above, above, BOXES=True)
+
+    pairs = (v.split(_MAX_TILES) for v in _upper(triton.cdiv(blocks, 32), low.device))
+    outer = (_mark(launch, i, j) for i, j in zip(*pairs))
+    return map(tile_pairs, _slabs(Tiles(*map(torch.cat, zip(*outer)))))
+
+
+def _quantize(
+    points: Tensor, radius: float, origin: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """INT8 rows, their lower bounds and inverse scales. See ALGORITHM.md, Section 3.1."""
+    n, d = points.shape
+    q = torch.empty((n, d), device=points.device, dtype=torch.int8)
+    bias, inv = points.new_empty(n), points.new_empty(n)
+    # Bound the scratch space for float64 even on large clouds.
+    batch = (1 << 22) // d
+    for start in range(0, n, batch):
+        rows = slice(start, start + batch)
+        x = points[rows].double()
+        if origin is not None:
+            x -= origin
+        peak = x.abs().amax(1).clamp_min(2.0 ** -26)
+        exponent = torch.frexp(peak / 127).exponent
+        scale = torch.ldexp(torch.ones_like(peak), exponent)
+        x /= scale[:, None]
+        rounded = x.round().clamp_(-127, 127)
+        q[rows] = rounded
+        # Each squared norm is an exact integer. Inflate the allowance for the
+        # two float64 sums, then round the per-row threshold outwards.
+        norm = rounded.square().sum(1)
+        error = (x - rounded).norm(dim=1)
+        allowance = 2 * (radius / (2 * scale) + error).square() * (1 + 2.0 ** -30)
+        lower = ((norm - allowance) * scale).float()
+        bias[rows] = torch.nextafter(lower, torch.full_like(lower, -math.inf))
+        inv[rows] = scale.reciprocal()
+    return q, bias, inv
+
+
+def _tensor_pairs(points: Tensor, radius: float) -> tuple[Tensor, Tensor] | None:
+    """A superset of the edges, or None to run the ordinary tile search."""
+    n, d = points.shape
+    if (n < _TENSOR_POINTS or not 256 <= d <= 16_384
+            or not 2.0 ** -16 <= radius <= 2.0 ** 16 or points.dtype != torch.float32
+            or not points.is_cuda or torch.version.cuda is None
+            or torch.cuda.get_device_capability(points.device)[0] < 8):
+        return None
+
+    # A block spans four ordinary tiles. Reduce a short final block separately.
+    block = 128
+    end = n // block * block
+    low, high = points[:end].view(-1, block, d).aminmax(dim=1)
+    if end < n:
+        lo, hi = points[end:].aminmax(dim=0, keepdim=True)
+        low, high = torch.cat((low, lo)), torch.cat((high, hi))
+    lo, hi = low.amin(0).double(), high.amax(0).double()
+    if torch.maximum(hi.max(), -lo.min()) > 2.0 ** 22:
+        return None
+    scale = 2.0 ** -math.frexp(radius)[1]
+    _, above = _screen(radius * scale, d)
+    blocks = _box_pairs(low.T.contiguous() * scale, high.T.contiguous() * scale, above)
+
+    # A shared offset can consume all the bits of a row. Shift only axes whose
+    # endpoints have the same sign and differ by at most a factor of two.
+    # Their midpoint and every subtraction are exact in float64 (Sterbenz).
+    origin = torch.where((hi <= 2 * lo) | (lo >= 2 * hi), (lo + hi) / 2, 0.)
+    q, bias, inv = _quantize(points, radius, origin if origin.any() else None)
+    capacity = min(_MAX_UNCLEAR, max(1 << 20, 64 * n))
+    pairs = points.new_empty(capacity, dtype=torch.int64)
+    count = pairs.new_zeros(1)
+    for i, j in blocks:
+        kernels.tensor_pairs[(len(i),)](
+            q, bias, inv, i, j, pairs, count, capacity, n, d,
+            BLOCK=block, K=64, num_warps=4, num_stages=3, enable_fp_fusion=False)
+        # A dense graph or a loose bound can fill the buffer. Discard the whole
+        # attempt so no edge is lost and the usual memory checks still apply.
+        if int(count) > capacity:
+            return None
+    pairs = pairs[:int(count)]
+    return (pairs // n).int(), (pairs % n).int()
+
+
+def _pack_pairs(n: int, i: Tensor, j: Tensor) -> Tiles:
+    """Restore deterministic tile order and row masks for the graph lookups."""
+    blocks = triton.cdiv(n, 32)
+    key = (i.long() // 32) * blocks + j // 32
+    key, order = key.sort()
+    key, tile, size = torch.unique_consecutive(key, return_inverse=True, return_counts=True)
+    row, col = i[order] % 32, j[order] % 32
+    bits = i.new_zeros((len(key), 32))
+    counts = i.new_zeros((len(key), 64), dtype=torch.uint8)
+    bits.view(-1).scatter_add_(0, tile * 32 + row, 1 << col)
+    one = torch.ones_like(row, dtype=torch.uint8)
+    counts.view(-1).scatter_add_(0, tile * 64 + col, one)
+    counts.view(-1).scatter_add_(0, tile * 64 + 32 + row, one)
+    return Tiles((key // blocks).int(), (key % blocks).int(), bits, counts, size.int())
+
+
 def near_tiles(
     points: Tensor, limit: float, max_edges: int | None = None,
 ) -> tuple[Tiles, int, int]:
@@ -163,30 +269,39 @@ def near_tiles(
     Edges have a squared length below ``limit`` in float64. Float32 sums cannot decide pairs
     near it. If there are many, float64 sums do, so that they cannot outnumber the edges by far.
     """
+    pairs = _tensor_pairs(points, math.sqrt(limit))
+    if pairs is None:
+        return _float_tiles(points, limit, max_edges)
+    i, j = pairs
+    keep = pair_squares(points, i, j, limit).isfinite()
+    i, j = i[keep], j[keep]
+    check_count(len(i), max_edges)
+    return _pack_pairs(len(points), i, j), len(i), 0
+
+
+def _float_tiles(
+    points: Tensor, limit: float, max_edges: int | None,
+) -> tuple[Tiles, int, int]:
+    """Mark pairs by direct float32 differences, with an exact fallback for ties."""
     n, d = points.shape
     device = points.device
     x, below, above = screened(points, math.sqrt(limit))
     unclear = torch.zeros(1, dtype=torch.int64, device=device)
     blocks = triton.cdiv(n, 32)
 
-    def mark(low, high, count, i, j, below, boxes):
-        return _mark(lambda grid, i, j, *out: kernels.tile_bits[grid](
-            low, high, i, j, *out, unclear, count, d, below, above, BOXES=boxes), i, j)
-
     if uses_boxes(n):
         # A gap between boxes has the same relative error as a coordinate difference.
         corners = torch.cat((x, x[:, -1:].expand(-1, 32 * blocks - n)), 1)
         corners = corners.view(d, blocks, 32)
         low, high = corners.amin(2), corners.amax(2)
-        pairs = (v.split(_MAX_TILES) for v in _upper(triton.cdiv(blocks, 32), device))
-        outer = (mark(low, high, blocks, i, j, above, True) for i, j in zip(*pairs))
-        tiles = map(tile_pairs, _slabs(Tiles(*map(torch.cat, zip(*outer)))))
+        tiles = _box_pairs(low, high, above)
     else:
         tiles = [_upper(blocks, device)]
     bound = torch.tensor([limit], dtype=torch.float64, device=device)
     parts, marked, unsure = [], 0, 0
     for i, j in tiles:
-        part = mark(x, x, n, i, j, below, False)
+        part = _mark(lambda grid, i, j, *out: kernels.tile_bits[grid](
+            x, x, i, j, *out, unclear, n, d, below, above, BOXES=False), i, j)
         found = int(unclear)
         if found > _MAX_UNCLEAR:
             part = _mark(lambda grid, *tiles: kernels.exact_bits[grid](
@@ -345,8 +460,13 @@ def edge_list(
         return i, i, points.new_empty(0)
     order = spatial_order(points) if uses_boxes(n) else None
     x = points if order is None else points[order]
-    tiles, marked, unclear = near_tiles(x, squared(cutoff), max_edges)
-    i, j = tile_pairs(tiles)
+    pairs = _tensor_pairs(x, cutoff)
+    if pairs is None:
+        tiles, _, unclear = _float_tiles(x, squared(cutoff), max_edges)
+        i, j = tile_pairs(tiles)
+    else:
+        i, j = pairs
+        unclear = len(i)
     length = lengths(x, i, j, cutoff)
     if unclear:
         keep = length < math.inf

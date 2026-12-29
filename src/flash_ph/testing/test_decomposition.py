@@ -149,22 +149,22 @@ def test_matrix_limits_and_wrapper():
 
 
 def test_pairs_skip_export_and_apparent_skips_reduction(monkeypatch):
-    from flash_ph.decomposition import _reduce as original
+    from flash_ph.cpu_reduction import _reduce as original
 
     def unexpected(*args, **kwargs):
         pytest.fail("unnecessary matrix construction or reduction")
 
     pts = torch.zeros(5, 2)
-    monkeypatch.setattr("flash_ph.decomposition._Columns.matrix", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_reduction._Columns.matrix", unexpected)
 
     def no_basis(column, owner, reduced, basis=None):
         assert basis is None
         return original(column, owner, reduced)
 
-    monkeypatch.setattr("flash_ph.decomposition._reduce", no_basis)
+    monkeypatch.setattr("flash_ph.cpu_reduction._reduce", no_basis)
     assert rips_persistence_pairs(pts, 1., 2)[2].birth_vertices.shape == (4, 3)
-    monkeypatch.setattr("flash_ph.decomposition._reduce", unexpected)
-    monkeypatch.setattr("flash_ph.reduce_h1_gpu._ranked_triangles", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_reduction._reduce", unexpected)
+    monkeypatch.setattr("flash_ph.cpu_h1_pairs._ranked_triangles", unexpected)
     assert rips_apparent_pairs(pts, 1., 2)[2].birth_vertices.shape == (4, 3)
 
 
@@ -195,7 +195,7 @@ def test_cpu_h1_pairs_fail_on_capacity_loss(monkeypatch):
 
 
 def test_h2_prunes_dependent_columns_only_for_pair_queries():
-    from flash_ph.decomposition import _cliques, _component_minima
+    from flash_ph.cpu_reduction import _cliques, _component_minima
 
     # Vertex 2 is reached from the first vertex via 4. Vertex 3 cannot
     # use vertex 1 as a bridge because 1 is outside this candidate set.

@@ -43,6 +43,10 @@ def _as_points(points) -> Tensor:
     return points.cuda() if from_numpy and torch.cuda.is_available() else points
 
 
+# Points that estimate the number of close pairs in each projection of a CPU scan.
+_SCAN_SAMPLE = 2048
+
+
 class RipsFiltration(NamedTuple):
     """Result of Rips filtration construction.
 
@@ -55,6 +59,11 @@ class RipsFiltration(NamedTuple):
     vert_adj_idx: Tensor  # (2E,) int32 — neighbor vertex indices
     vert_adj_rank: Tensor # (2E,) int32 — edge_rank per adjacency entry
     n: int                # number of original points
+
+
+def _edge_vertices(filt: RipsFiltration, ranks: Tensor) -> Tensor:
+    ranks = ranks.long()
+    return torch.stack((filt.edge_i[ranks], filt.edge_j[ranks]), dim=1)
 
 
 def _filtration_order(dist: Tensor, edge_i: Tensor, edge_j: Tensor) -> Tensor:
@@ -143,10 +152,53 @@ def rips_filtration(
     return RipsFiltration(i, j, dist, *_build_vertex_csr(i, j, n), n)
 
 
+def _scan_order(x: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """Order points along a projection in which few pairs are close.
+
+    Returns the order, the sorted projection and a window. Pairs that are farther
+    apart than the window in the projection are not below the cutoff.
+
+    The widest axis is the default. Points on its normal planes, such as two sides
+    of a square, all share one value. A sample estimates whether the second axis or
+    a diagonal of both has far fewer close pairs. It affects the cost only.
+    """
+    n, d = x.shape
+    span = np.ptp(x, axis=0)
+    first = int(span.argmax())
+    key, window = x[:, first], cutoff
+    if d > 1:
+        span[first] = -1.0
+        a, b = key, x[:, int(span.argmax())]
+        # The difference of a sum of two coordinates is at most sqrt(2) times the
+        # distance. Twice the cutoff leaves room for relative rounding errors, and
+        # the last term for those of sums at large offsets.
+        scale = float(np.abs(a).max() + np.abs(b).max())
+        diagonal = 2 * cutoff + 4 * np.finfo(np.float64).eps * scale
+        sample = slice(None)
+        if n > _SCAN_SAMPLE:
+            sample = np.random.default_rng(0).integers(n, size=_SCAN_SAMPLE)
+        u, v = a[sample], b[sample]
+
+        def close_pairs(values, width):
+            values = np.sort(values)
+            ends = np.searchsorted(values, values + width, side="right")
+            return int(ends.sum()) - len(values) * (len(values) + 1) // 2
+
+        counts = [close_pairs(u, cutoff), close_pairs(v, cutoff),
+                  close_pairs(u + v, diagonal), close_pairs(u - v, diagonal)]
+        best = int(np.argmin(counts))
+        # Small counts are noise, and then the widest axis is fast enough.
+        if counts[0] >= 64 and 4 * counts[best] < counts[0]:
+            key = (a, b, a + b, a - b)[best]
+            window = cutoff if best < 2 else diagonal
+    index = key.argsort(kind="stable").astype(np.int32)
+    return index, key[index], window
+
+
 def _cpu_edge_enumerate(
     pts: Tensor, n: int, max_edge_length: float, *, max_edges: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Scan the upper triangle, pruning by one coordinate for short cutoffs."""
+    """Scan the upper triangle, pruning by one projection for short cutoffs."""
     if n < 2 or max_edge_length == 0:
         empty = pts.new_empty(0, dtype=torch.int32)
         return empty, empty.clone(), pts.new_empty(0)
@@ -180,15 +232,11 @@ def _cpu_edge_enumerate(
     from flash_ph._numba_utils import _distance_batch
 
     # When the cutoff spans most of the cloud, keep the sequential access
-    # pattern. A projection on the widest axis is useful for short cutoffs.
-    span = np.ptp(x, axis=0)
-    axis = int(span.argmax())
-    index = None
-    if 4 * max_edge_length < span[axis]:
-        index = x[:, axis].argsort(kind="stable").astype(np.int32)
+    # pattern. A projection is useful for short cutoffs.
+    index, key, window = None, np.empty(0), max_edge_length
+    if 4 * max_edge_length < np.ptp(x, axis=0).max():
+        index, key, window = _scan_order(x, max_edge_length)
         x = x[index]
-    else:
-        axis = -1
 
     # Stop at the edge budget, even for a dense input. Scratch is bounded
     # independently of the number of potential pairs.
@@ -198,7 +246,8 @@ def _cpu_edge_enumerate(
     while i < n - 1:
         u, v = np.empty((2, capacity), np.int32)
         dist = np.empty(capacity, np.float32)
-        used, i, j = _distance_batch(x, axis, max_edge_length, i, j, u, v, dist)
+        used, i, j = _distance_batch(
+            x, key, window, max_edge_length, i, j, u, v, dist)
         count += used
         check(count)
         if used:

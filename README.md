@@ -210,7 +210,7 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 
 - **Exact** Vietoris-Rips and Čech persistent homology over Z/2Z.
 - **Euclidean metric** from float32 coordinates. Squared differences are summed in float64 and each length is rounded once to float32. It does not depend on the device or coordinate order, except for sums within float64 rounding error of a float32 rounding boundary or the cutoff.
-- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`). Only simplex pairs, CPU diagrams, `backend="gpu"` and `backend="giotto"` require n < 65536 for it. `cech_persistence` requires CUDA.
+- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`). On CUDA, simplex queries and explicit diagram backends require n < 65536 for H2. CPU diagrams can still exceed the giotto-ph simplex index range when many vertices have neighbours. `cech_persistence` requires CUDA.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
 - **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
@@ -299,7 +299,7 @@ and counting visits every triangle outside the timed region.
 | Edges | fewer than 2^30 | int32 offsets of the neighbour lists |
 | Neighbours | 32,768 earlier ones at one end of each edge | Widest Triton program. Near neighbours or bit rows settle most edges without this limit. Otherwise `MemoryError` is raised. |
 | Coordinates | 64 for a part of all pairs | With more, the graph has all pairs below the cutoff from the start. Without a cutoff, that fits about 20,000 points on 48 GB. H0 alone has no such limit. |
-| n for H2 pairs and explicit backends | < 65,536 | 16-bit vertex packing in int64 keys |
+| n for CUDA H2 simplex queries and explicit backends | < 65,536 | 16-bit vertex packing in int64 keys |
 | GPU memory | about 140 bytes per edge | Neighbour lists and their search. Without a cutoff, only a part of the pairs becomes edges. |
 
 ## Related Work

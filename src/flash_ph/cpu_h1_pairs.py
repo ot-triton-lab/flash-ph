@@ -13,9 +13,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from flash_ph._results import SimplexPairs
 from flash_ph.kernels.triangle_kernel import triangle_enumerate
-from flash_ph.persistence import SimplexPairs, _edge_vertices
-from flash_ph.rips import RipsFiltration
+from flash_ph.rips import RipsFiltration, _edge_vertices
 
 
 def _ranked_triangles(filt: RipsFiltration, **limits):
@@ -30,7 +30,7 @@ def _ranked_triangles(filt: RipsFiltration, **limits):
     return vertices, max_ranks, (max_ranks.long() << 32 | third).argsort()
 
 
-def _h1_apparent_pairs(filt: RipsFiltration) -> SimplexPairs:
+def h1_apparent_pairs(filt: RipsFiltration) -> SimplexPairs:
     from flash_ph.kernels.apparent_pair_kernel import apparent_pair_scan
 
     # A triangle's last edge cannot be in the forest. Scan every edge
@@ -65,10 +65,10 @@ def _h1_simplex_pairs(
 
 
 # ---------------------------------------------------------------------------
-# Face rank lookup (GPU)
+# Face rank lookup
 # ---------------------------------------------------------------------------
 
-def _lookup_face_ranks_gpu(
+def _lookup_face_ranks(
     tri_v0: Tensor, tri_v1: Tensor, tri_v2: Tensor,
     edge_i: Tensor, edge_j: Tensor, n: int,
 ) -> Tensor:
@@ -107,14 +107,14 @@ def _lookup_face_ranks_gpu(
 
 
 # ---------------------------------------------------------------------------
-# Cofacet CSR construction (GPU)
+# Cofacet CSR construction
 # ---------------------------------------------------------------------------
 
 def _build_cofacet_csr_h1(
     face_ranks: Tensor, tri_global_rank: Tensor, E: int, T: int,
     device: torch.device,
 ) -> tuple[Tensor, Tensor]:
-    """Build edge → triangle cofacet CSR on GPU.
+    """Build edge → triangle cofacet CSR.
 
     For each edge (column), lists the global ranks of triangles containing
     that edge, sorted ascending within each edge.
@@ -150,35 +150,24 @@ def _build_cofacet_csr_h1(
 
 
 # ---------------------------------------------------------------------------
-# GPU apparent pair pre-detection
+# Apparent pair detection
 # ---------------------------------------------------------------------------
 
-def _gpu_apparent_pair_predetect(
+def _apparent_pivots(
     col_ranks: Tensor,
     cofacet_offsets: Tensor,
     cofacet_ranks: Tensor,
     skip_mask: Tensor,
-    rank_to_filt: Tensor,
     total: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Compute cofacet_max_face_rank, detect apparent pairs, extract results.
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Find the latest face of each triangle and all apparent pivots.
 
-    Replicates steps 1–3 of ``_general_cohomology_reduce_gpu_prepass``
-    so that the fallback decision can be made *before* Numba reduction.
-
-    Returns
-    -------
-    cof_max_face : (total,) int32 — scatter-max face rank per simplex
-    is_apparent : (K,) bool — apparent pair mask
-    ap_births : (A,) int32 — apparent pair birth ranks (positive persistence)
-    ap_deaths : (A,) int32 — apparent pair death ranks (positive persistence)
-    ap_pivots : (A',) int32 — ALL apparent pair pivots (for merge)
+    Simplex queries retain every apparent pair, including ties. Return
+    the pivot ranks in the same order as the set bits of the edge mask.
     """
     dev = col_ranks.device
     K = col_ranks.shape[0]
     n_cof = cofacet_ranks.shape[0]
-
-    rank_to_filt_gpu = rank_to_filt.to(dev)
 
     # --- scatter-max: cofacet_max_face_rank ---
     entry_idx = torch.arange(n_cof, device=dev)
@@ -209,19 +198,11 @@ def _gpu_apparent_pair_predetect(
         & (cof_max_face[youngest_cof.long()] == col_ranks)
     )
 
-    # --- extract apparent pair results ---
-    ap_col_ranks = col_ranks[is_apparent]
-    ap_pivots_all = youngest_cof[is_apparent]
-    pos_pers = (rank_to_filt_gpu[ap_pivots_all.long()]
-                > rank_to_filt_gpu[ap_col_ranks.long()])
-    ap_births = ap_col_ranks[pos_pers]
-    ap_deaths = ap_pivots_all[pos_pers]
-
-    return cof_max_face, is_apparent, ap_births, ap_deaths, ap_pivots_all
+    return cof_max_face, is_apparent, youngest_cof[is_apparent]
 
 
 # ---------------------------------------------------------------------------
-# CPU transfer + Numba pool setup (inlined from gpu_prepass steps 4-5)
+# Numba pool setup
 # ---------------------------------------------------------------------------
 
 def _prepare_numba_state(
@@ -233,7 +214,7 @@ def _prepare_numba_state(
     cof_max_face: Tensor,
     is_apparent: Tensor,
 ):
-    """Transfer GPU tensors to CPU and prepopulate Numba hash map + pool.
+    """Initialize the Numba hash map and column pool with apparent pivots.
 
     Returns numpy arrays ready for ``reduce_columns``.
     """
@@ -247,7 +228,7 @@ def _prepare_numba_state(
     extended_skip = skip_mask.clone()
     extended_skip[is_apparent] = True
 
-    # Transfer to CPU
+    # Convert the CPU tensors to the dtypes the Numba reducer expects.
     col_np = col_ranks.cpu().to(torch.int32).numpy()
     off_np = cofacet_offsets.cpu().to(torch.int32).numpy()
     cof_np = cofacet_ranks.cpu().to(torch.int32).numpy()
@@ -333,7 +314,7 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
 
     if max(E + T, 3 * T) > torch.iinfo(torch.int32).max:
         raise OverflowError("Native H1 triangle ranks or cofacet offsets exceed int32")
-    face_ranks = _lookup_face_ranks_gpu(*triangles, filt.edge_i, filt.edge_j, filt.n)
+    face_ranks = _lookup_face_ranks(*triangles, filt.edge_i, filt.edge_j, filt.n)
     tri_global_rank = torch.empty(T, dtype=torch.int32, device=device)
     tri_global_rank[tri_sort_perm] = torch.arange(T, dtype=torch.int32, device=device) + E
     cofacet_offsets, cofacet_ranks = _build_cofacet_csr_h1(
@@ -342,8 +323,8 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
     length = filt.edge_dist
     rank_to_filt = torch.cat([length, length[tri_max_rank[tri_sort_perm].long()]])
     col_ranks = torch.arange(E, dtype=torch.int32, device=device)
-    cof_max_face, is_apparent, _, _, ap_deaths = _gpu_apparent_pair_predetect(
-        col_ranks, cofacet_offsets, cofacet_ranks, forest, rank_to_filt, E + T,
+    cof_max_face, is_apparent, ap_deaths = _apparent_pivots(
+        col_ranks, cofacet_offsets, cofacet_ranks, forest, E + T,
     )
     births, deaths, essential = (
         torch.from_numpy(a).to(device) for a in _reduce_full(*_prepare_numba_state(

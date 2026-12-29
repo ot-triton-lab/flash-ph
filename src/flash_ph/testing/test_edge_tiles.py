@@ -25,6 +25,10 @@ def device():
 
 
 cuda = pytest.mark.skipif(INTERPRET or not torch.cuda.is_available(), reason="CUDA required")
+# Triton before 3.6 always flushes subnormals, so diagrams never use the matrix there.
+matrix = pytest.mark.skipif(
+    INTERPRET or not torch.cuda.is_available() or not edges._keeps_subnormals(),
+    reason="requires CUDA and Triton with enable_reflect_ftz")
 
 
 def _reference(points, cutoff):
@@ -240,11 +244,10 @@ def test_matrix_limits():
             edges.length_matrix(x, 1.)
 
 
-@cuda
+@matrix
 def test_versions_of_triton_that_flush_subnormals_use_lists(monkeypatch):
     from flash_ph import rips_persistence
 
-    assert edges._keeps_subnormals()
     x = torch.rand(2000, 2, generator=torch.Generator().manual_seed(0)).cuda()
     expected = rips_persistence(x, INF)
     monkeypatch.setattr(edges, "_keeps_subnormals", lambda: False)
@@ -318,7 +321,7 @@ def _midpoints(d):
     return x.float()
 
 
-@cuda
+@matrix
 @pytest.mark.parametrize("d", [1, 2, 6, 100])
 @pytest.mark.parametrize("kind", ["midpoint", "cube", "scales", "grid", "tiny", "huge", "same"])
 def test_length_matrix_equals_float64_sums(d, kind):
@@ -346,29 +349,38 @@ def test_length_matrix_equals_float64_sums(d, kind):
         assert torch.equal(edges.length_matrix(x.cuda(), cutoff).cpu(), expected)
 
 
+def _length_matrix_edges(points, cutoff):
+    lengths = edges.length_matrix(points, cutoff)
+    i, j = lengths.isfinite().triu().nonzero().int().T
+    return i, j, lengths[i, j]
+
+
 @cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
-def test_default_dtype_does_not_matter(monkeypatch, dtype):
+@pytest.mark.parametrize("find", [
+    edges.edge_list, pytest.param(_length_matrix_edges, marks=matrix),
+])
+def test_default_dtype_does_not_matter(monkeypatch, dtype, find):
     x = torch.tensor([[0.], [1.0001], [3.]]).cuda()
     cutoff = 1.0002  # below 1.0001 in float16
-    expected = edges.length_matrix(x, cutoff)
-    assert expected.isfinite().sum() == 2
+    expected = _reference(x, cutoff)
+    assert len(expected[0]) == 1
     monkeypatch.setattr(edges, "ALL_TILES", 1)
     before = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
-        assert torch.equal(edges.length_matrix(x, cutoff), expected)
-        _check(x, cutoff, x.device)
+        for a, b in zip(find(x, cutoff), expected):
+            assert torch.equal(a.cpu(), b)
     finally:
         torch.set_default_dtype(before)
 
 
-@cuda
+@matrix
 def test_dense_graphs_take_lengths_from_the_matrix(monkeypatch):
     x = torch.rand(300, 9, generator=torch.Generator().manual_seed(1))
     calls = []
-    matrix = edges.length_matrix
-    monkeypatch.setattr(edges, "length_matrix", lambda *a: calls.append(1) or matrix(*a))
+    compute = edges.length_matrix
+    monkeypatch.setattr(edges, "length_matrix", lambda *a: calls.append(1) or compute(*a))
     monkeypatch.setattr(edges, "_MATRIX_WORK", 1)
     device = torch.device("cuda", torch.cuda.current_device())
     for cutoff in (INF, 1.2, float(_reference(x, INF)[2].sort().values[20_000])):
@@ -377,11 +389,12 @@ def test_dense_graphs_take_lengths_from_the_matrix(monkeypatch):
 
 
 @cuda
-def test_overflowing_lengths_are_an_error():
+@pytest.mark.parametrize("find", [
+    edges.edge_list, pytest.param(_length_matrix_edges, marks=matrix),
+])
+def test_overflowing_lengths_are_an_error(find):
     x = torch.tensor([[-3e38], [3e38], [2.9e38]], device="cuda")
-    for find in (edges.edge_list, edges.length_matrix):
-        for cutoff in (INF, 1e39):
-            with pytest.raises(OverflowError, match="float32"):
-                find(x, cutoff)
-    assert len(edges.edge_list(x, 1e38)[0]) == 1
-    assert edges.length_matrix(x, 1e38).isfinite().sum() == 2
+    for cutoff in (INF, 1e39):
+        with pytest.raises(OverflowError, match="float32"):
+            find(x, cutoff)
+    assert len(find(x, 1e38)[0]) == 1
