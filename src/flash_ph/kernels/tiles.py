@@ -271,7 +271,8 @@ def row_offsets(COUNTS, SIDES, FIRST, OFFSET, DEGREE, CHUNK: tl.constexpr):
 
 
 @triton.jit
-def neighbours(TI, TJ, BITS, START, OFFSET, PTR, RANK, VERTEX, VERTEX_RANK, SLOT):
+def neighbours(TI, TJ, BITS, START, OFFSET, PTR, RANK, VERTEX, VERTEX_RANK, SLOT,
+               COMPACT: tl.constexpr = False):
     """Write both directions of the edges of a tile into lists sorted by vertex.
 
     RANK holds the filtration rank of each edge in tile order. SLOT gets the two
@@ -291,13 +292,14 @@ def neighbours(TI, TJ, BITS, START, OFFSET, PTR, RANK, VERTEX, VERTEX_RANK, SLOT
     second = tl.load(PTR + j) + tl.load(side + lane)
     at_i = first[:, None] + tl.cumsum(pair, 1) - 1
     at_j = second[None, :] + tl.cumsum(pair, 0) - 1
-    tl.store(VERTEX + at_i, j[None, :], on)
-    tl.store(VERTEX + at_j, i[:, None], on)
     tl.store(VERTEX_RANK + at_i, rank, on)
     tl.store(VERTEX_RANK + at_j, rank, on)
-    slot = SLOT + 2 * e.to(tl.int64)
-    tl.store(slot, at_i, on)
-    tl.store(slot + 1, at_j, on)
+    if not COMPACT:
+        tl.store(VERTEX + at_i, j[None, :], on)
+        tl.store(VERTEX + at_j, i[:, None], on)
+        slot = SLOT + 2 * e.to(tl.int64)
+        tl.store(slot, at_i, on)
+        tl.store(slot + 1, at_j, on)
 
 
 @triton.jit
@@ -438,3 +440,41 @@ def append_rows(ROWS, COUNT, CAPACITY, NEAR_RANK, start, stop, steps, keep, e, a
         tl.store(ROWS + 4 * slot + 1, a, keep)
         tl.store(ROWS + 4 * slot + 2, b, keep)
         tl.store(ROWS + 4 * slot + 3, size.to(tl.int32), keep)
+
+
+@triton.jit
+def compact_rows(
+    KEYS, PTR, ENDS, NEAR, NEAR_RANK, MINIMUM, offset, n, BLOCK: tl.constexpr
+):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = t < n
+    key = tl.load(KEYS + t, on, 0)
+    row = (key >> 32).to(tl.int32)
+    rank = key.to(tl.int32)
+    a = tl.load(ENDS + 2 * rank, on, 0)
+    b = tl.load(ENDS + 2 * rank + 1, on, 0)
+    swap = (row == b).to(tl.int32)
+    size = offset + t - tl.load(PTR + row, on, 0)
+    # A lexicographic minimum over the two directed rows. A tie keeps a first.
+    tl.atomic_min(MINIMUM + rank, 2 * size + swap, on, sem="relaxed")
+    tl.store(NEAR + offset + t, tl.where(swap != 0, a, b), on)
+    tl.store(NEAR_RANK + offset + t, rank, on)
+
+
+@triton.jit
+def orient_compact(AT, ORDER, CHOICE, ENDS, OUT, n, BLOCK: tl.constexpr):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    on = t < n
+    pos = tl.load(AT + t, on, 0)
+    rank = tl.load(ORDER + pos, on, 0)
+    code = tl.load(CHOICE + rank, on, 0).to(tl.int32)
+    if CHOICE.dtype.element_ty == tl.int16:
+        code = code & 65535
+    a = tl.load(ENDS + 2 * rank, on, 0)
+    b = tl.load(ENDS + 2 * rank + 1, on, 0)
+    row = OUT + 4 * t.to(tl.int64)
+    swap = (code & 1) != 0
+    tl.store(row, rank, on)
+    tl.store(row + 1, tl.where(swap, b, a), on)
+    tl.store(row + 2, tl.where(swap, a, b), on)
+    tl.store(row + 3, code >> 1, on)

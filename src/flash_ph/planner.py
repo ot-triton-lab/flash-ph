@@ -11,9 +11,9 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from flash_ph import edges
+from flash_ph import edges, rips_bits, rips_stream
 from flash_ph.edges import pair_squares
-from flash_ph.graph import Graph, build
+from flash_ph.graph import Graph, build, table_size
 from flash_ph.late import Late, TooMany
 
 # Pairs from which a graph with a part of them is tried first, and the edges of that
@@ -26,6 +26,10 @@ LARGE_PAIRS = 1 << 25
 # Memory of a graph and its search, in bytes per edge, with room to spare, and the share of
 # the free memory that the largest graph may take.
 _BYTES = 200
+# The streamed search needs about 42 bytes per pair for the graph, 20 for
+# per-edge state, and room for the tile table, chunk scratch and H2 reduction.
+_STREAM_BYTES = 104
+_STREAM_EDGES = 1 << 26
 _SHARE = 0.7
 # Number of points used to estimate when the remaining classes die.
 _SAMPLE = 512
@@ -50,6 +54,30 @@ def tiles(points: Tensor, limit: float) -> edges.Tiles:
 def build_graph(kind, points: Tensor, limit: float) -> Graph:
     """Graph of the pairs with a squared length below ``limit``."""
     return build(tiles(points, limit), points, lambda i, j: kind.lengths(points, i, j, limit))
+
+
+def _can_stream(kind, points: Tensor) -> bool:
+    n = len(points)
+    return (kind.lune and points.is_cuda and rips_bits._BIT_POINTS < n <= rips_stream.MAX_POINTS
+            and n * (n - 1) // 2 >= _STREAM_EDGES)
+
+
+def _stream_budget(points: Tensor) -> int:
+    return min((1 << 30) - 1, edges.free_bytes(points.device) // _STREAM_BYTES)
+
+
+def build_h2_graph(kind, points: Tensor, limit: float) -> Graph | rips_stream.CompactGraph:
+    """Choose from actual tile counts. Keep the bitmap and Čech paths unchanged."""
+    if not _can_stream(kind, points):
+        return build_graph(kind, points, limit)
+    ordinary = edge_budget(points)
+    marked, count, unsure = edges.near_tiles(points, limit, _stream_budget(points))
+    if count >= _STREAM_EDGES and table_size(len(points), count):
+        builder = rips_stream.build
+    else:
+        edges.check_count(count - unsure, ordinary)
+        builder = build
+    return builder(marked, points, lambda i, j: kind.lengths(points, i, j, limit))
 
 
 class LengthSample:
@@ -217,6 +245,12 @@ def next_h2_limit(
     late: Late, limit: float, edges: int, lengths: LengthSample, alive: Tensor, solve,
 ) -> float:
     """Advance strictly, using the cutoff if ties prevent a larger sampled limit."""
+    # Avoid two large link scans when the final graph is already within a
+    # factor of two of the next one and fits the streamed memory estimate.
+    if (4 * edges >= _STREAM_EDGES and math.isfinite(late.cutoff)
+            and _can_stream(late.kind, late.points)
+            and lengths.every <= min(8 * edges, .9 * _stream_budget(late.points))):
+        return late.cutoff
     more = lengths.quantile(4 * edges)
     if len(alive) and late.kind.square(float(alive.max())) < limit / 4:
         more = max(more, last_death(late.kind, late.points, late.cutoff, solve))

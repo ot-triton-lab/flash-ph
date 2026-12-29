@@ -25,6 +25,7 @@ from flash_ph.geometry import CellSearch as Search
 from flash_ph.graph import Graph, build
 from flash_ph.kernels import h2 as kernels
 from flash_ph.late import Late
+from flash_ph.rips_stream import HostForest, PackedTree
 
 # Initial space per column for pending triangles and output entries.
 _STACK = 128
@@ -57,6 +58,8 @@ def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
 
     If any column runs out of space, repeat with twice the stack.
     """
+    packed = isinstance(search.tree, PackedTree)
+    tree, high = search.tree if packed else (search.tree, None)
     size, begin = max(4, _STACK), 0
     done = [ends.new_empty(0, dtype=torch.long)]
     while begin < len(cells):
@@ -64,7 +67,7 @@ def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
         stack = ends.new_zeros((len(part), size), dtype=torch.long)
         lost = ends.new_zeros(1)
         kernels.flow[(len(part),)](
-            part, ends, search.root, search.start, search.tree, *graph.lookup(), stack, size,
+            part, ends, search.root, search.start, tree, high, *graph.lookup(), stack, size,
             lost, LOOKUP=len(graph.table) > 0, num_warps=1)
         status = int(lost)
         if status > 1:
@@ -91,10 +94,20 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
     search = late.kind.tetrahedra(graph, ends, limit, E + len(tail) + 1)
     pairs = h1.pair_edges(graph, tail, later, search.edges)
     first = h1.intervals(pairs.birth, pairs.killer, pairs.value)
+    merges = pairs.merges
 
     starts = torch.ones_like(search.edges.value, dtype=torch.bool)
     starts[pairs.killer[pairs.killer >= 0]] = False
     births = starts.nonzero()[:, 0]
+    if isinstance(search.tree, HostForest):
+        # An intermediate prefix still needs length and near for the late search.
+        # On the last graph free them before restoring the parent records.
+        del pairs
+        if limit == late.cutoff:
+            graph.length = graph.length.new_empty(0)
+            graph.near = ends.new_empty(0)
+        search = search._replace(edges=search.edges._replace(faces=ends.new_empty(0)))
+        search = search._replace(tree=search.tree.restore())
     killer = torch.full_like(births, -1)
     parts, done, more = [], 0, _FIRST + 2 * len(births)
     # The first tetrahedra often end all classes, and later ones may have long boundaries.
@@ -103,7 +116,7 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
         parts.append((done << 32) + boundary[starts[boundary & LOW]])
         done, more = min(len(search.cells), done + more), 4 * more
         killer = killing_triangles(births, torch.cat(parts), len(starts), done)
-    return pairs.merges, first, h1.intervals(search.edges.value[births], killer, search.value)
+    return merges, first, h1.intervals(search.edges.value[births], killer, search.value)
 
 
 def _settled(late: Late, graph: Graph, limit: float) -> bool:
@@ -140,12 +153,14 @@ def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
         return merges, first, first[:0]
     limit, tail, square, lengths, graph = planner.initial_graph(late)
     while True:
-        graph = graph or planner.build_graph(kind, points, limit)
+        graph = graph or planner.build_h2_graph(kind, points, limit)
         result = _reduce(graph, limit, late, tail, kind.value(square))
         alive = result[2][result[2][:, 1].isinf(), 0]
         if limit == cutoff or not len(alive) and _settled(late, graph, limit):
             return result
-        limit = planner.next_h2_limit(late, limit, len(graph.length), lengths, alive, h0_h1_h2)
+        # Budget the next graph after releasing the previous adjacency.
+        edge_count = len(graph.length)
         graph = None
+        limit = planner.next_h2_limit(late, limit, edge_count, lengths, alive, h0_h1_h2)
         keep = square >= limit
         tail, square = tail[keep], square[keep]

@@ -1,0 +1,172 @@
+"""The batched Rips H2 path, forced on small inputs with independent answers."""
+import math
+
+import pytest
+import torch
+
+from flash_ph import edges, graph, h2, planner, rips_bits, rips_persistence
+from flash_ph import rips_stream as stream
+from flash_ph.cech import Cech
+from flash_ph.rips_h1 import Rips
+from flash_ph.testing.reference import bars, cloud, full_complex
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def test_pack_parent_and_vertex_bits():
+    vertex = torch.tensor([0, 65535, 65536, 131071, 0, 65536], dtype=torch.int32)
+    parent = torch.tensor([65536, 1, 131071, -1, -65537, -(1 << 22)], dtype=torch.int32)
+    word, high = stream.pack(vertex, parent)
+    assert word.element_size() + high.element_size() == 5
+    for i, (x, y) in enumerate(zip(vertex.tolist(), parent.tolist())):
+        code = (int(high[i]) << 32) | (int(word[i]) & 0xFFFFFFFF)
+        assert (code & 65535) | (((code >> 32) & 1) << 16) == x
+        bits = ((code >> 16) & 65535) | ((code >> 33) << 16)
+        assert bits - ((bits >> 22) << 23) == y
+
+
+def test_row_batches_keep_wide_and_empty_rows(monkeypatch):
+    monkeypatch.setattr(graph, "_ROW_BATCH", 4)
+    lengths = torch.tensor([0, 2, 2, 0, 11, 1, 0, 1, 0])
+    ptr = torch.nn.functional.pad(lengths.cumsum(0), (1, 0))
+    parts = list(graph.row_batches(ptr))
+    assert [s for _, _, s in parts] == [slice(0, 4), slice(4, 15), slice(15, 17)]
+    rank = torch.arange(17).flip(0).int()
+    keys = torch.cat([graph.row_keys(ptr, rank, *part) for part in parts])
+    rows = torch.repeat_interleave(lengths)
+    assert torch.equal(keys, (rows << 32) | rank)
+
+
+@pytest.fixture
+def force(monkeypatch):
+    monkeypatch.setattr(planner, "_STREAM_EDGES", 1)
+    monkeypatch.setattr(rips_bits, "_BIT_POINTS", 0)
+    monkeypatch.setattr(stream, "_BATCH", 57)
+    monkeypatch.setattr(graph, "_ROW_BATCH", 113)
+
+
+@cuda
+@pytest.mark.parametrize("kind,d,r", [
+    ("sphere", 3, math.inf), ("grid", 4, math.sqrt(5)), ("uniform", 6, 1.05),
+])
+def test_compact_lookup_and_orientation(force, monkeypatch, kind, d, r):
+    x = cloud(kind, 85, d, 3)
+    limit = edges.squared(r)
+    # Exercise multiple whole-row sorts, including a row larger than the batch.
+    monkeypatch.setattr(graph, "_ROW_BATCH", 31)
+    monkeypatch.setattr(graph, "_ROWS", (8,))
+    full = planner.build_graph(Rips, x, limit)
+    g = planner.build_h2_graph(Rips, x, limit)
+    assert isinstance(g, stream.CompactGraph)
+    assert g.choice.element_size() == 2 and g.vertex.numel() == 0
+    assert not hasattr(g, 'slot') and not hasattr(g, 'earlier')
+    for name in ("ptr", "table", "sides", "order", "length", "rank", "near", "near_rank"):
+        assert torch.equal(getattr(g, name), getattr(full, name)), name
+    ranks = torch.arange(len(g.length), device=x.device)
+    ij = g.ends(ranks)
+    assert torch.equal(ij, full.ends(ranks))
+    assert torch.equal(g.ranks(*ij.T), ranks.int())
+    assert torch.equal(g.ranks(*ij.T.flip(0)), ranks.int())
+    at = (g.order < len(ranks)).nonzero()[:, 0]
+    assert torch.equal(g.rows(at), full.rows(at))
+
+
+@cuda
+@pytest.mark.parametrize("kind,d,r", [
+    ("sphere", 3, 1.6), ("grid", 4, math.sqrt(5)), ("grid", 4, math.nextafter(math.sqrt(5), math.inf)),
+    ("clusters", 2, .6), ("uniform", 15, math.inf), ("near-grid", 3, 3.),
+])
+def test_streamed_diagrams(force, monkeypatch, kind, d, r):
+    x = cloud(kind, 31, d, 5)
+    expected = full_complex("rips", x, r / 2, max_dim=2)
+    seen = []
+    batch = stream._batch
+
+    def record(*args):
+        result = batch(*args)
+        seen.append(len(result))
+        return result
+
+    monkeypatch.setattr(stream, "_batch", record)
+    monkeypatch.setattr(stream, "_BATCH", 17)
+    monkeypatch.setattr(stream, "_INITIAL_RECORDS", 0)  # force local retries
+    monkeypatch.setattr(h2, "_STACK", 4)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert bars(rips_persistence(x, r, 2)) == expected
+    assert len(seen) > 1
+
+
+@cuda
+def test_no_forest_records(force):
+    # A simple path. Every edge has empty link.
+    x = torch.arange(80, device='cuda', dtype=torch.float32)[:, None]
+    h0, h1, h2_dgm = rips_persistence(x, 1.1, 2)
+    assert h0[:, 1].isinf().sum() == 1
+    assert len(h1) == len(h2_dgm) == 0
+
+
+@cuda
+def test_stream_bounds_and_fallback(force, monkeypatch):
+    x = cloud("sphere", 40, 3, 7)
+    assert not planner._can_stream(Cech, x)
+    assert not planner._can_stream(Rips, x.cpu())
+    assert not planner._can_stream(Rips, x[:1].expand(stream.MAX_POINTS + 1, -1))
+    # Only graphs with tile lookup may omit the vertex-indexed neighbour lists.
+    with monkeypatch.context() as m:
+        m.setattr(graph, "_TABLE_BLOCKS", 0)
+        assert isinstance(planner.build_h2_graph(Rips, x, math.inf), graph.Graph)
+    with monkeypatch.context() as m:
+        m.setattr(stream, "_MAX_ROWS", 1)
+        with pytest.raises(MemoryError, match="32-bit"):
+            rips_persistence(x, math.inf, 2)
+    with monkeypatch.context() as m:
+        m.setattr(stream, "_MAX_ROOTS", 0)
+        with pytest.raises(MemoryError, match="23-bit"):
+            rips_persistence(x, math.inf, 2)
+
+
+@cuda
+def test_orientation_code_at_16_bit_boundary():
+    # A 32768-entry earlier list requires more than 16 bits with the swap flag.
+    at = torch.arange(4, device="cuda")
+    rank = at.flip(0).int()
+    ends = torch.tensor([[3, 7]], dtype=torch.int32, device="cuda").expand(4, 2).contiguous()
+    codes = torch.tensor([0, 1, 65534, 65535], dtype=torch.int32, device="cuda")
+    for choice in (codes.short(), codes + 2):
+        out = ends.new_empty((4, 4))
+        graph.kernels.orient_compact[(1,)](at, rank, choice, ends, out, 4, BLOCK=32)
+        expected = codes if choice.dtype == torch.int16 else codes + 2
+        assert torch.equal(out[:, 3].flip(0), expected >> 1)
+        assert out[:, 1:3].tolist() == [[7, 3], [3, 7], [7, 3], [3, 7]]
+
+
+@cuda
+def test_streamed_growth_and_cutoff(monkeypatch, force):
+    # The octahedron has an H2 interval still open at the first limit.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(stream, "_BATCH", 3)
+    eye = torch.eye(3, device="cuda")
+    x = torch.cat((eye, -eye))
+    first = edges.squared(1.5)
+
+    def initial(late):
+        lengths = SimpleNamespace(every=15, quantile=lambda _: late.cutoff)
+        return planner.InitialGraph(first, x.new_empty((0, 2), dtype=torch.int32),
+                                    x.new_empty(0, dtype=torch.float64), lengths, None)
+
+    monkeypatch.setattr(planner, "initial_graph", initial)
+    result = rips_persistence(x, 2.1, 2)
+    assert bars(result) == full_complex("rips", x, 2.1 / 2, max_dim=2)
+
+
+@cuda
+def test_growth_shortcut_requires_room(monkeypatch, force):
+    from types import SimpleNamespace
+
+    late = SimpleNamespace(kind=Rips, cutoff=9., points=cloud("sphere", 40, 3, 1))
+    sample = SimpleNamespace(every=80, quantile=lambda n: 4.)
+    monkeypatch.setattr(planner, "_stream_budget", lambda _: 100)
+    assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 9.
+    monkeypatch.setattr(planner, "_stream_budget", lambda _: 70)
+    assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 4.

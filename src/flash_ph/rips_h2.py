@@ -23,7 +23,7 @@ import torch
 from torch import Tensor
 import triton
 
-from flash_ph import h1
+from flash_ph import h1, rips_stream
 from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import rips_h2 as kernels
@@ -38,6 +38,8 @@ _MANY, _SAMPLE = 1 << 20, 64
 
 def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     """Forests of all links, with one row per point that the first one does not see."""
+    if isinstance(graph, rips_stream.CompactGraph):
+        return rips_stream.search(graph, ends, size)
     E = len(graph.length)
     faces = ends.new_empty((size, 2))
     root = ends.new_empty(E)
