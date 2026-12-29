@@ -255,3 +255,68 @@ def test_overwide_link_rejected_before_scan(force, monkeypatch):
     monkeypatch.setattr(graph, "_WIDTHS", (32,))
     with pytest.raises(MemoryError, match="close to each other"):
         planner.build_h2_graph(Rips, x, math.inf)
+
+
+def test_root_trial_cost():
+    assert stream._trials(100, 0, 0) == 1       # first stars cover every link
+    assert stream._trials(100, 6, 0) == 1       # few insertions to save
+    assert stream._trials(100, 1000, 950) == 1  # alternatives rarely help
+    assert stream._trials(100, 500, 160) == 8
+    assert stream._trials(100, 500, 10) == 32
+
+
+@cuda
+def test_better_link_root(force):
+    # For pq the first candidate misses b. The second sees both a and b.
+    # The chosen root must also change both faces sent to the H1 search.
+    x = torch.tensor([[-1., 0.], [1., 0.], [0., .5], [0., -.7], [0., -1.6]], device="cuda")
+    g = planner.build_h2_graph(Rips, x, math.inf)
+    e = int(g.ranks(*g.order.new_tensor([[0], [1]])))
+    for trials, expected, left in [(1, 2, 1), (8, 3, 0)]:
+        faces = g.order.new_empty((len(g.length), 2))
+        root = g.order.new_empty(len(g.length))
+        start = torch.zeros_like(faces)
+        stream._batch(g, 0, faces, root, start, 0, trials)
+        assert int(root[e]) == expected
+        assert int(start[e, 1]) == left
+        other = g.ranks(g.endpoints[e], root[e].expand(2))
+        assert torch.equal(faces[e].sort().values, other.sort().values)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [8, 32])
+@pytest.mark.parametrize("kind", ["grid", "sphere", "normal"])
+def test_root_search_matches_full_complex(force, monkeypatch, trials, kind):
+    x = cloud(kind, 23, 4, 37)
+    if kind == "grid":
+        x[-1] = x[0]
+    expected = full_complex("rips", x, max_dim=2)
+    monkeypatch.setattr(stream, "_root_trials", lambda _: trials)
+    monkeypatch.setattr(stream, "_INITIAL_RECORDS", 0)
+    assert bars(rips_persistence(x, math.inf, 2)) == expected
+
+
+@cuda
+def test_root_probe_matches_search(force, monkeypatch):
+    # Probe every real edge, including empty links. A failed candidate must
+    # never displace a better one, even when all members have been tried.
+    monkeypatch.setattr(stream, "_BATCH", 1 << 15)
+    x = cloud("normal", 70, 8, 11)
+    g = planner.build_h2_graph(Rips, x, math.inf)
+    assert len(g.order) <= stream._ROOT_SAMPLE
+    faces = g.order.new_empty((len(g.length), 2))
+    root = g.order.new_empty(len(g.length))
+    left = []
+    components = []
+    for trials in (1, 8, 32):
+        start = torch.zeros_like(faces)
+        tree = stream._batch(g, 0, faces, root, start, 0, trials)
+        left.append(start[:, 1])
+        e, a, b = tree.T
+        components.append(e[(e >= 0) & (a == b)].sort().values)
+    assert (left[1] <= left[0]).all() and (left[1] < left[0]).any()
+    assert (left[2] <= left[1]).all()
+    assert torch.equal(components[0], components[1])
+    assert torch.equal(components[0], components[2])
+    expected = stream._trials(len(g.length), int(left[0].sum()), int(left[1].sum()))
+    assert stream._root_trials(g) == expected

@@ -21,19 +21,9 @@ def _pick(lane, first, second, WIDTH: tl.constexpr):
 
 
 @triton.jit
-def link_forest(
-    ORDER, ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    FACES, ROOT, START, OUT, COUNT, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
-):
-    """One edge pq per program. Grow a forest of its link from the first root.
-
-    FACES gets the two edges to that root, or -1 for an empty link. Neighbours of
-    the root have it as parent. START gives the first row and count of exceptions
-    in OUT, (edge, vertex, parent), with further roots their own parents. A row
-    (~edge, x, y) is a chord. The fundamental cycles of the chords span link H1.
-    """
-    lane = tl.arange(0, WIDTH)
-    row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
+def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+          FACES, ROOT, LOOKUP: tl.constexpr, TRIALS: tl.constexpr):
+    """Choose the root whose star leaves the fewest vertices to insert."""
     e = tl.load(row)
     q = tl.load(row + 2)
     on = lane < tl.load(row + 3)
@@ -46,17 +36,81 @@ def link_forest(
     # Near the midpoint is a guess only. All membership tests use ranks.
     a = tl.load(LENGTH + pv, member, 0.)
     b = tl.load(LENGTH + qv, member, 0.)
-    pick, some, _ = least(a * a + b * b, lane, member, member)
+    score = a * a + b * b
+    pick, some, _ = least(score, lane, member, member)
     pick = tl.where(some, pick, 0)
     root = tl.load(NEAR + start + pick, some, -1)
-    tl.store(ROOT + e, root)
-    tl.store(FACES + 2 * e, tl.max(tl.where(member & (lane == pick), pv, -1), 0))
-    tl.store(FACES + 2 * e + 1, tl.max(tl.where(member & (lane == pick), qv, -1), 0))
     edge = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
                  tl.maximum(root, 0), v, member, LOOKUP) < e
-    seen = member & ((lane == pick) | edge)
-    todo = member & ~seen
+    todo = member & (lane != pick) & ~edge
     count = tl.sum(todo.to(tl.int32), 0)
+    initial = count
+    if TRIALS > 1:
+        available = member & (lane != pick)
+        tried = 1
+        while (tried < TRIALS) & (count > 0):
+            which, found, _ = least(score, lane, available, available)
+            which = tl.where(found, which, 0)
+            candidate = tl.load(NEAR + start + which, found, 0)
+            covered = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                            candidate, v, member & found, LOOKUP) < e
+            rest = member & (lane != which) & ~covered
+            missed = tl.sum(rest.to(tl.int32), 0)
+            better = found & (missed < count)
+            root = tl.where(better, candidate, root)
+            pick = tl.where(better, which, pick)
+            todo = tl.where(better, rest, todo)
+            count = tl.where(better, missed, count)
+            available = available & (lane != which)
+            tried = tl.where(found, tried + 1, TRIALS)
+    if FACES is not None:
+        tl.store(ROOT + e, root)
+        if TRIALS > 1:
+            # Fetch two scalar ranks instead of keeping both vectors live
+            # across the loop. The H1 witness must match the winning root.
+            first = tl.load(NEAR_RANK + start + pick, some, -1)
+            other = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                          q, tl.maximum(root, 0), some, LOOKUP)
+            second = tl.where(some, other, -1)
+        else:
+            first = tl.max(tl.where(member & (lane == pick), pv, -1), 0)
+            second = tl.max(tl.where(member & (lane == pick), qv, -1), 0)
+        tl.store(FACES + 2 * e, first)
+        tl.store(FACES + 2 * e + 1, second)
+    return e, start, v, member, todo, initial, count
+
+
+@triton.jit
+def sample_roots(ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                 COUNTS, WIDTH: tl.constexpr, TRIALS: tl.constexpr):
+    """Only count vertices outside the first and best stars. No forests or chords."""
+    i = tl.program_id(0)
+    _, _, _, _, _, initial, best = _star(
+        ROWS + 4 * i, tl.arange(0, WIDTH), NEAR, NEAR_RANK, LENGTH,
+        TABLE, SIDES, PTR, NBR, RANK, blocks, steps, None, None, True, TRIALS)
+    tl.store(COUNTS + 2 * i, initial)
+    tl.store(COUNTS + 2 * i + 1, best)
+
+
+@triton.jit
+def link_forest(
+    ORDER, ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    FACES, ROOT, START, OUT, COUNT, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
+    TRIALS: tl.constexpr = 1,
+):
+    """One edge pq per program. Grow a forest of its link from the first root.
+
+    FACES gets the two edges to that root, or -1 for an empty link. Neighbours of
+    the root have it as parent. START gives the first row and count of exceptions
+    in OUT, (edge, vertex, parent), with further roots their own parents. A row
+    (~edge, x, y) is a chord. The fundamental cycles of the chords span link H1.
+    """
+    lane = tl.arange(0, WIDTH)
+    row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
+    e, start, v, member, todo, _, count = _star(
+        row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+        FACES, ROOT, LOOKUP, TRIALS)
+    seen = member & ~todo
     if count > 0:
         slot = tl.atomic_add(COUNT, count.to(tl.int64))
         tl.store(START + 2 * e, slot)

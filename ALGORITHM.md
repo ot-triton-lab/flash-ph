@@ -723,6 +723,22 @@ degree at most 32,768, four otherwise. With two-byte codes, the persistent
 graph arrays cost 42 bytes per marked pair plus row pointers and lookup
 tables. The link search adds 20 bytes per edge for faces, roots and offsets.
 
+The streamed search tests up to eight candidate roots on at most 4,096
+evenly spaced positions in tile order. It skips positions without an edge.
+For $m$ sampled links let $A,B$ be the total numbers of vertices outside
+the first and best closed stars. A rough work estimate counts one star per
+link and one insertion per remaining vertex. If $4(A-B) \le m+A$, use one
+root candidate throughout the graph. Otherwise try up to eight, or up to
+32 when $8B<A$. These thresholds affect running time and memory use.
+
+For each edge, visit candidates by the same midpoint score as in Section 3.7.
+Keep the first candidate unless a later star covers strictly more vertices.
+Stop at a covering star or when the candidates run out. Every selected
+root belongs to the link by exact edge ranks. Its closed star is a cone,
+so the same forest argument applies. Both H1 witness edges and H2 parents
+use the chosen root. The number of vertices still to insert cannot increase.
+The chords can change, so this gives no bound on the total record count.
+
 One batch handles at most $2^{21}$ candidate edges. A retry only reruns
 that batch. The GPU retains extra roots and chords, and copies exceptions
 to pinned host memory on a transfer stream. Each record uses 17 bits for
