@@ -11,9 +11,9 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from flash_ph import edges
+from flash_ph import edges, rips_bits, rips_stream
 from flash_ph.edges import pair_squares
-from flash_ph.graph import Graph, build
+from flash_ph.graph import Graph, build, table_size
 from flash_ph.late import Late, TooMany
 
 # Pairs from which a graph with a part of them is tried first, and the edges of that
@@ -26,6 +26,10 @@ LARGE_PAIRS = 1 << 25
 # Memory of a graph and its search, in bytes per edge, with room to spare, and the share of
 # the free memory that the largest graph may take.
 _BYTES = 200
+# The streamed search needs about 42 bytes per pair for the graph, 20 for
+# per-edge state, and room for the tile table, chunk scratch and H2 reduction.
+_STREAM_BYTES = 104
+_STREAM_EDGES = 1 << 26
 _SHARE = 0.7
 # Number of points used to estimate when the remaining classes die.
 _SAMPLE = 512
@@ -50,6 +54,37 @@ def tiles(points: Tensor, limit: float) -> edges.Tiles:
 def build_graph(kind, points: Tensor, limit: float) -> Graph:
     """Graph of the pairs with a squared length below ``limit``."""
     return build(tiles(points, limit), points, lambda i, j: kind.lengths(points, i, j, limit))
+
+
+def _can_stream(kind, points: Tensor) -> bool:
+    n = len(points)
+    return kind.lune and points.is_cuda and rips_bits._BIT_POINTS < n <= rips_stream.MAX_POINTS
+
+
+def _stream_minimum(ordinary: int) -> int:
+    """Avoid host staging on graphs with ample device headroom.
+
+    On a smaller GPU start streaming as soon as the ordinary budget runs out.
+    """
+    return min(ordinary + 1, max(_STREAM_EDGES, int(_SHARE * ordinary)))
+
+
+def _stream_budget(points: Tensor) -> int:
+    return min((1 << 30) - 1, edges.free_bytes(points.device) // _STREAM_BYTES)
+
+
+def build_h2_graph(kind, points: Tensor, limit: float) -> Graph | rips_stream.CompactGraph:
+    """Choose from actual tile counts. Keep the bitmap and Čech paths unchanged."""
+    if not _can_stream(kind, points):
+        return build_graph(kind, points, limit)
+    ordinary = edge_budget(points)
+    marked, count, unsure = edges.near_tiles(points, limit, _stream_budget(points))
+    if count >= _stream_minimum(ordinary) and table_size(len(points), count):
+        builder = rips_stream.build
+    else:
+        edges.check_count(count - unsure, ordinary)
+        builder = build
+    return builder(marked, points, lambda i, j: kind.lengths(points, i, j, limit))
 
 
 class LengthSample:

@@ -6,11 +6,14 @@ then returns radii.
 """
 from __future__ import annotations
 
-from typing import NamedTuple, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeVar, runtime_checkable
 
 from torch import Tensor
 
 from flash_ph.graph import Graph
+
+if TYPE_CHECKING:
+    from flash_ph.rips_stream import HostForest, PackedTree
 
 
 class EdgeSearch(NamedTuple):
@@ -32,12 +35,13 @@ class CellSearch(NamedTuple):
     -1. ``start`` has the first row of each edge and their number. A row is an edge, the
     third point of a triangle and its parent, or the complement of its number in
     ``edges.triangles``. ``cells`` are tetrahedra, as an edge and two points, with
-    ascending values.
+    ascending values. Large Rips graphs can stage the same parent records on
+    the host and then read them from a packed tree.
     """
     edges: EdgeSearch
     root: Tensor
     start: Tensor
-    tree: Tensor
+    tree: Tensor | HostForest | PackedTree
     cells: Tensor
     value: Tensor
 

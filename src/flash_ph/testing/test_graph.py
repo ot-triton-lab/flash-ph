@@ -20,7 +20,7 @@ CLOUDS = [("uniform", 45, 2, .5), ("uniform", 40, 6, .9), ("grid", 40, 3, 9.), (
 @pytest.mark.parametrize("rows", [(64, 128, 256), (64,), (0,)])
 @pytest.mark.parametrize("name, n, d, r", CLOUDS)
 def test_neighbour_lists(monkeypatch, name, n, d, r, rows):
-    # Longer lists than the widest kernel are sorted globally.
+    # Lists longer than the widest kernel are sorted in batches of whole rows.
     monkeypatch.setattr(graph, "_ROWS", rows)
     x = cloud(name, n, d, 7)
     f, g = rips_filtration(x, r), planner.build_graph(Rips, x, squared(r))

@@ -34,7 +34,7 @@ def _faces(ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, e, x, y, use, LOOK
 
 @triton.jit
 def flow(
-    CHORDS, ENDS, ROOT, START, TREE, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    CHORDS, ENDS, ROOT, START, TREE, HIGH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     STACK, capacity, LOST, LOOKUP: tl.constexpr,
 ):
     """Project the four faces of pqxy, one column per warp.
@@ -69,12 +69,24 @@ def flow(
         root = tl.load(ROOT + e, on, 0)
         y = root
         known = root >= 0
-        at = tl.load(START + 2 * e, on, 0).to(tl.int64)
+        at = tl.load(START + 2 * e, on, 0).to(tl.uint32).to(tl.int64)
         count = tl.load(START + 2 * e + 1, on, 0)
         for j in range(tl.max(count, 0)):
-            row = TREE + 3 * (at + j)
-            same = tl.load(row + 1, j < count, -1) == x
-            y = tl.where(same, tl.load(row + 2, same, 0), y)
+            if HIGH is None:
+                row = TREE + 3 * (at + j)
+                same = tl.load(row + 1, j < count, -1) == x
+                y = tl.where(same, tl.load(row + 2, same, 0), y)
+            else:
+                # See rips_stream.pack. Wide high words already carry the sign.
+                word = tl.load(TREE + at + j, j < count, 0)
+                bits = tl.load(HIGH + at + j, j < count, 0).to(tl.int32)
+                vertex = (word & 65535) | ((bits & 1) << 16)
+                same = (j < count) & (vertex == x)
+                upper = bits >> 1
+                if HIGH.dtype.element_ty == tl.uint8:
+                    upper = upper - ((upper & 64) << 1)
+                parent = ((word >> 16) & 65535) | (upper << 16)
+                y = tl.where(same, parent, y)
             known = known | same
         if tl.max((on & ~known).to(tl.int32), 0) > 0:
             tl.atomic_or(LOST, 2)
