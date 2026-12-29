@@ -19,7 +19,8 @@ from flash_ph.late import emit
 
 # Vertices occupy 17 bits. The remaining 23 bits include the sign of a parent.
 MAX_POINTS = 1 << 17
-_MAX_ROOTS = 1 << 22
+_NARROW_ROOTS = 1 << 22
+_MAX_ROOTS = (1 << 31) - 1
 _MAX_ROWS = 1 << 32
 # Boundary keys reserve the sign bit and hold a 31-bit column number.
 _MAX_CHORDS = (1 << 31) - 1
@@ -105,15 +106,23 @@ class PackedTree(NamedTuple):
     high: Tensor
 
 
-def pack(vertex: Tensor, parent: Tensor) -> PackedTree:
-    """Store both low halves in one word and the remaining 1+7 bits in a byte."""
+def pack(vertex: Tensor, parent: Tensor, *, wide: bool = False) -> PackedTree:
+    """One low word, then a byte or a word for the high bits.
+
+    Parents on the host are vertex IDs. Only numbered roots can require
+    more than 23 signed bits, so the wide form is needed only on restore.
+    """
     low = (vertex & 65535) | (parent << 16)
-    high = ((vertex >> 16) | (((parent >> 16) & 127) << 1)).byte()
-    return PackedTree(low, high)
+    high = (vertex >> 16) | ((parent >> 16) << 1)
+    return PackedTree(low, high if wide else high.byte())
 
 
 def _offload(data: Tensor, stream: torch.cuda.Stream) -> Tensor:
-    host = torch.empty_like(data, device="cpu", pin_memory=True)
+    try:
+        host = torch.empty_like(data, device="cpu", pin_memory=True)
+    except RuntimeError as exc:
+        raise MemoryError("Streaming Rips H2 needs more pinned host memory. "
+                          "Try a smaller cutoff or a larger host memory allocation.") from exc
     stream.wait_stream(torch.cuda.current_stream(data.device))
     with torch.cuda.stream(stream):
         host.copy_(data, non_blocking=True)
@@ -131,7 +140,8 @@ class HostForest(NamedTuple):
     def restore(self) -> PackedTree:
         device = self.roots.device
         low = torch.empty(self.count, dtype=torch.int32, device=device)
-        high = torch.empty(self.count, dtype=torch.uint8, device=device)
+        wide = len(self.roots) > _NARROW_ROOTS
+        high = torch.empty(self.count, dtype=torch.int32 if wide else torch.uint8, device=device)
         offset = 0
         for words, flags in self.blocks:
             end = offset + len(words)
@@ -139,7 +149,7 @@ class HostForest(NamedTuple):
             high[offset:end].copy_(flags, non_blocking=True)
             offset = end
         # The on-device root triples now contain complemented triangle IDs.
-        low[self.positions], high[self.positions] = pack(*self.roots[:, 1:].T)
+        low[self.positions], high[self.positions] = pack(*self.roots[:, 1:].T, wide=wide)
         return PackedTree(low, high)
 
 
@@ -200,7 +210,7 @@ def search(g: CompactGraph, ends: Tensor, size: int) -> CellSearch:
     if sum(map(len, chords)) > _MAX_CHORDS:
         raise MemoryError("Too many H2 chords for signed boundary keys")
     if sum(map(len, extra)) > _MAX_ROOTS:
-        raise MemoryError("Too many triangles for signed 23-bit H2 parent indices")
+        raise MemoryError("Too many triangles for signed H2 parent indices")
     roots = torch.cat(extra)
     at = torch.arange(len(roots), device=ends.device)
     first = EdgeSearch(faces, *number(g, ends, roots, at, lambda longest, *_: longest))

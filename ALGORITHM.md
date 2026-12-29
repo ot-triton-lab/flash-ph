@@ -708,7 +708,9 @@ supports, simplex keys and requested outputs.
 
 On CUDA, automatic Rips H2 can stream the list search when there are more
 than 32,768 and at most 131,072 distinct points, a tile lookup table is
-available, and at least $2^{26}$ pairs are marked. The planner estimates
+available, and the graph would use at least 70% of the ordinary pair budget.
+The usual minimum is $2^{26}$ marked pairs. On smaller GPUs the planner can
+switch earlier if the graph exceeds the ordinary budget. It estimates
 104 bytes per marked pair for this path. The actual peak depends on the
 links. A graph still has to fit in device memory.
 
@@ -724,7 +726,9 @@ tables. The link search adds 20 bytes per edge for faces, roots and offsets.
 One batch handles at most $2^{21}$ candidate edges. A retry only reruns
 that batch. The GPU retains extra roots and chords, and copies exceptions
 to pinned host memory on a transfer stream. Each record uses 17 bits for
-the vertex and 23 signed bits for the parent or complemented triangle ID.
+the vertex and 23 signed bits for its parent. If more than $2^{22}$ extra
+roots need complemented triangle IDs, the GPU widens the high byte to an
+int32 on restore, giving eight bytes per record.
 The batch offsets are accumulated as unsigned 32-bit indices. After H1,
 the solver releases its face array before restoring the packed parents.
 Their offsets still refer to the original order, so a projected boundary
@@ -737,7 +741,7 @@ The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 Automatic diagrams hold what the GPU leaves of the matrices of births and
 needed triangles or chords, and their reduced rows. The streamed Rips H2 path
 also stages five bytes per emitted record in pinned host buffers, up to
-$2^{32}$ records, with room for at most $2^{22}$ extra roots. These are
+$2^{32}$ records. These are
 record limits. Allocator overhead and the available host and device memory
 can impose lower limits. CPU simplex pairs store their residual
 columns in a pool and raise `MemoryError` if it exceeds its capacity.

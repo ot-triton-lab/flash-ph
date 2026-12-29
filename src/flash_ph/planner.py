@@ -58,8 +58,15 @@ def build_graph(kind, points: Tensor, limit: float) -> Graph:
 
 def _can_stream(kind, points: Tensor) -> bool:
     n = len(points)
-    return (kind.lune and points.is_cuda and rips_bits._BIT_POINTS < n <= rips_stream.MAX_POINTS
-            and n * (n - 1) // 2 >= _STREAM_EDGES)
+    return kind.lune and points.is_cuda and rips_bits._BIT_POINTS < n <= rips_stream.MAX_POINTS
+
+
+def _stream_minimum(ordinary: int) -> int:
+    """Avoid host staging on graphs with ample device headroom.
+
+    On a smaller GPU start streaming as soon as the ordinary budget runs out.
+    """
+    return min(ordinary + 1, max(_STREAM_EDGES, int(_SHARE * ordinary)))
 
 
 def _stream_budget(points: Tensor) -> int:
@@ -72,7 +79,7 @@ def build_h2_graph(kind, points: Tensor, limit: float) -> Graph | rips_stream.Co
         return build_graph(kind, points, limit)
     ordinary = edge_budget(points)
     marked, count, unsure = edges.near_tiles(points, limit, _stream_budget(points))
-    if count >= _STREAM_EDGES and table_size(len(points), count):
+    if count >= _stream_minimum(ordinary) and table_size(len(points), count):
         builder = rips_stream.build
     else:
         edges.check_count(count - unsure, ordinary)
@@ -245,12 +252,6 @@ def next_h2_limit(
     late: Late, limit: float, edges: int, lengths: LengthSample, alive: Tensor, solve,
 ) -> float:
     """Advance strictly, using the cutoff if ties prevent a larger sampled limit."""
-    # Avoid two large link scans when the final graph is already within a
-    # factor of two of the next one and fits the streamed memory estimate.
-    if (4 * edges >= _STREAM_EDGES and math.isfinite(late.cutoff)
-            and _can_stream(late.kind, late.points)
-            and lengths.every <= min(8 * edges, .9 * _stream_budget(late.points))):
-        return late.cutoff
     more = lengths.quantile(4 * edges)
     if len(alive) and late.kind.square(float(alive.max())) < limit / 4:
         more = max(more, last_death(late.kind, late.points, late.cutoff, solve))

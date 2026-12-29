@@ -77,13 +77,15 @@ def flow(
                 same = tl.load(row + 1, j < count, -1) == x
                 y = tl.where(same, tl.load(row + 2, same, 0), y)
             else:
-                # See rips_stream.pack. Sign-extend the high seven parent bits.
+                # See rips_stream.pack. Wide high words already carry the sign.
                 word = tl.load(TREE + at + j, j < count, 0)
                 bits = tl.load(HIGH + at + j, j < count, 0).to(tl.int32)
                 vertex = (word & 65535) | ((bits & 1) << 16)
                 same = (j < count) & (vertex == x)
                 upper = bits >> 1
-                parent = ((word >> 16) & 65535) | ((upper - ((upper & 64) << 1)) << 16)
+                if HIGH.dtype.element_ty == tl.uint8:
+                    upper = upper - ((upper & 64) << 1)
+                parent = ((word >> 16) & 65535) | (upper << 16)
                 y = tl.where(same, parent, y)
             known = known | same
         if tl.max((on & ~known).to(tl.int32), 0) > 0:

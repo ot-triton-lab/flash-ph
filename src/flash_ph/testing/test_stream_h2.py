@@ -39,7 +39,7 @@ def test_row_batches_keep_wide_and_empty_rows(monkeypatch):
 
 @pytest.fixture
 def force(monkeypatch):
-    monkeypatch.setattr(planner, "_STREAM_EDGES", 1)
+    monkeypatch.setattr(planner, "_stream_minimum", lambda _: 1)
     monkeypatch.setattr(rips_bits, "_BIT_POINTS", 0)
     monkeypatch.setattr(stream, "_BATCH", 57)
     monkeypatch.setattr(graph, "_ROW_BATCH", 113)
@@ -126,7 +126,7 @@ def test_stream_bounds_and_fallback(force, monkeypatch):
             rips_persistence(torch.cat((eye, -eye)), math.inf, 2)
     with monkeypatch.context() as m:
         m.setattr(stream, "_MAX_ROOTS", 0)
-        with pytest.raises(MemoryError, match="23-bit"):
+        with pytest.raises(MemoryError, match="parent indices"):
             rips_persistence(x, math.inf, 2)
 
 
@@ -166,18 +166,6 @@ def test_streamed_growth_and_cutoff(monkeypatch, force):
 
 
 @cuda
-def test_growth_shortcut_requires_room(monkeypatch, force):
-    from types import SimpleNamespace
-
-    late = SimpleNamespace(kind=Rips, cutoff=9., points=cloud("sphere", 40, 3, 1))
-    sample = SimpleNamespace(every=80, quantile=lambda n: 4.)
-    monkeypatch.setattr(planner, "_stream_budget", lambda _: 100)
-    assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 9.
-    monkeypatch.setattr(planner, "_stream_budget", lambda _: 70)
-    assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 4.
-
-
-@cuda
 def test_batch_start_offsets_above_signed_int32(force, monkeypatch):
     # Offset a small real batch as if 2^31 records had already been spilled.
     # The records for each edge remain contiguous even with interleaved chords.
@@ -196,3 +184,61 @@ def test_batch_start_offsets_above_signed_int32(force, monkeypatch):
     last = first + start[indices, 1] - 1
     assert torch.equal(tree[first, 0], indices.int())
     assert torch.equal(tree[last, 0], indices.int())
+
+
+def test_stream_threshold_tracks_device_budget():
+    assert planner._stream_minimum(43_000_000) == 43_000_001
+    assert planner._stream_minimum(300_000_000) > 120_000_000
+
+
+def test_wide_parent_restore():
+    # Parent fields on the host only contain unsigned vertex IDs.
+    roots = torch.tensor([[0, 131071, -(1 << 22) - 1], [1, 65536, -2147483647]], dtype=torch.int32)
+    word, high = stream.pack(*roots[:, 1:].T, wide=True)
+    assert high.dtype == torch.int32
+    assert torch.equal((word & 65535) | ((high & 1) << 16), roots[:, 1])
+    assert torch.equal(((word >> 16) & 65535) | ((high >> 1) << 16), roots[:, 2])
+
+
+def test_pinned_allocation_error(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("pin_memory allocation failed")
+
+    monkeypatch.setattr(torch, "empty_like", unavailable)
+    with pytest.raises(MemoryError, match="pinned host memory"):
+        stream._offload(torch.zeros(1), None)
+
+
+@cuda
+@pytest.mark.parametrize("settled", [True, False])
+def test_late_search_keeps_neighbours(monkeypatch, force, settled):
+    from types import SimpleNamespace
+
+    x = cloud("uniform", 28, 2, 9)
+    seen = []
+
+    def initial(late):
+        lengths = SimpleNamespace(quantile=lambda _: late.cutoff)
+        return planner.InitialGraph(2., x.new_empty((0, 2), dtype=torch.int32),
+                                    x.new_empty(0, dtype=torch.float64), lengths, None)
+
+    def check(late, g, limit):
+        assert isinstance(g, stream.CompactGraph)
+        assert len(g.length) == 28 * 27 // 2
+        assert len(g.near) == int(g.ptr[-1]) == 2 * len(g.length)
+        seen.append(limit)
+        return settled
+
+    monkeypatch.setattr(planner, "initial_graph", initial)
+    monkeypatch.setattr(h2, "_settled", check)
+    monkeypatch.setattr(stream, "_NARROW_ROOTS", 0)
+    assert bars(rips_persistence(x, math.inf, 2)) == full_complex("rips", x, max_dim=2)
+    assert seen == [2.]
+
+
+@cuda
+def test_wide_root_indices_in_projection(monkeypatch, force):
+    monkeypatch.setattr(stream, "_NARROW_ROOTS", 0)
+    eye = torch.eye(3, device="cuda")
+    x = torch.cat((eye, -eye))
+    assert bars(rips_persistence(x, math.inf, 2)) == full_complex("rips", x, max_dim=2)
