@@ -15,7 +15,7 @@ import triton
 from flash_ph import edges, graph
 from flash_ph.geometry import CellSearch, EdgeSearch
 from flash_ph.kernels import rips_h2, tiles as kernels
-from flash_ph.late import emit
+from flash_ph.late import TooMany, emit
 
 # Vertices occupy 17 bits. The remaining 23 bits include the sign of a parent.
 MAX_POINTS = 1 << 17
@@ -27,6 +27,11 @@ _MAX_CHORDS = (1 << 31) - 1
 # Keep even a retry local to this many marked pairs.
 _BATCH = 1 << 21
 _INITIAL_RECORDS = 24
+# At most 192 MiB of output triples for a batch, unless just one link
+# needs more. Packing and the later H1 and H2 reductions use other buffers.
+_BATCH_RECORDS = 1 << 24
+_ROOT_SAMPLE = 4096
+_ROOT_TRIALS = 8
 
 
 @dataclass
@@ -156,9 +161,37 @@ class HostForest(NamedTuple):
         return PackedTree(low, high)
 
 
+def _trials(rows: int, initial: int, best: int, probes: int) -> int:
+    """Skip extra probes on nearly covered links and when few pay off."""
+    # A probe checks one neighbourhood. An insertion also needs the
+    # components of its attachment. Allow up to two probes per insertion saved.
+    saved = initial - best
+    if 4 * saved <= rows + initial or 2 * saved <= probes:
+        return 1
+    # Try longer only when the first eight candidates remove most exceptions.
+    return 4 * _ROOT_TRIALS if 8 * best < initial else _ROOT_TRIALS
+
+
+def _root_trials(g: CompactGraph) -> int:
+    """Probe across tile order once. The graph and the ordering stay untouched."""
+    n = min(_ROOT_SAMPLE, len(g.order))
+    if not n or not len(g.length):
+        return 1
+    at = ((2 * torch.arange(n, device=g.order.device) + 1) * len(g.order)) // (2 * n)
+    rows = g.rows(at[g.order[at] < len(g.length)])
+    if not len(rows):
+        return 1
+    width = triton.next_power_of_2(max(32, int(rows[:, 3].max())))
+    counts = rows.new_empty((len(rows), 3))
+    rips_h2.sample_roots[(len(rows),)](
+        rows, g.near, g.near_rank, g.length, *g.lookup(), counts,
+        WIDTH=width, TRIALS=_ROOT_TRIALS, num_warps=min(32, max(1, width // 128)))
+    return _trials(len(rows), *counts.sum(0).tolist())
+
+
 def _batch(g: CompactGraph, begin: int, faces: Tensor, root: Tensor, start: Tensor,
-           written: int) -> Tensor:
-    ranks = g.order[begin:begin + _BATCH]
+           written: int, trials: int = 1, end: int | None = None) -> Tensor:
+    ranks = g.order[begin:begin + _BATCH if end is None else end]
     rows = g.rows((ranks < len(g.length)).nonzero()[:, 0] + begin)
     if not len(rows):
         return root.new_empty((0, 3))
@@ -168,9 +201,12 @@ def _batch(g: CompactGraph, begin: int, faces: Tensor, root: Tensor, start: Tens
         for order, options in launches:
             rips_h2.link_forest[(len(order),)](
                 order, rows, g.near, g.near_rank, g.length, *g.lookup(),
-                faces, root, start, out, count, capacity, **options)
+                faces, root, start, out, count, capacity, TRIALS=trials, **options)
 
-    tree = emit(launch, 3, root.device, max(1, _INITIAL_RECORDS * len(rows)))
+    capacity = min(_BATCH_RECORDS, max(1, _INITIAL_RECORDS * len(rows)))
+    # A single link is indivisible. Keep the ordinary emit limit for it.
+    most = _BATCH_RECORDS if len(rows) > 1 else (1 << 31) - 1
+    tree = emit(launch, 3, root.device, capacity, most=most)
     if written + len(tree) > _MAX_ROWS:
         raise MemoryError("Too many link records for 32-bit H2 offsets")
     if written:
@@ -184,14 +220,28 @@ def search(g: CompactGraph, ends: Tensor, size: int) -> CellSearch:
     """Stream disjoint edge ranges. Only chords and extra roots stay on the GPU."""
     from flash_ph.h2 import number
 
+    trials = _root_trials(g)
     faces = ends.new_empty((size, 2))
     root = ends.new_empty(len(g.length))
     start = ends.new_zeros((len(g.length), 2))
     transfer = torch.cuda.Stream(device=ends.device)
     blocks, extra, positions, chords = [], [], [], []
     written = 0
-    for begin in range(0, len(g.order), _BATCH):
-        tree = _batch(g, begin, faces, root, start, written)
+    begin, batch = 0, _BATCH
+    while begin < len(g.order):
+        end = min(begin + batch, len(g.order))
+        try:
+            tree = _batch(g, begin, faces, root, start, written, trials, end)
+        except TooMany:
+            # No offsets have been shifted and nothing has been offloaded.
+            # The next launch overwrites the same faces, roots and ranges.
+            if end - begin == 1:
+                raise
+            batch = (end - begin) // 2
+            continue
+        begin = end
+        if len(tree) <= _BATCH_RECORDS // 4:
+            batch = min(2 * batch, _BATCH)
         if len(tree):
             edge, vertex, parent = tree.T
             at = ((edge >= 0) & (vertex == parent)).nonzero()[:, 0]

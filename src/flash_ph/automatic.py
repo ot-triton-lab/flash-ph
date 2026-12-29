@@ -70,7 +70,7 @@ def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
     return points[others], kind.unit(kind.value(square.amin(0, keepdim=True)))
 
 
-def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
+def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False) -> list[Tensor]:
     """Sorted diagrams, keeping only bars of positive length above H0.
 
     ``cutoff`` is the square of a length.
@@ -87,11 +87,12 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
     # All squared values are below twice that of the diagonal of a box around the points.
-    if cutoff < math.inf and cutoff > 4 * float(
+    if not replay and cutoff < math.inf and cutoff > 4 * float(
             (points.amax(0).double() - points.amin(0)).square().sum()):
         cutoff = math.inf
     far = []
-    while cutoff == math.inf and len(points) > _MOST_FAR and (found := _outlier(kind, points)):
+    while not replay and cutoff == math.inf and len(points) > _MOST_FAR and (
+            found := _outlier(kind, points)):
         points, value = found
         far.insert(0, value)
     # Axes on which all points agree add nothing to the lengths.
@@ -100,7 +101,11 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tens
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
     try:
-        if max_dim == 2:
+        if replay:
+            from flash_ph.rips_replay import solve
+
+            merges, *found = solve(late)
+        elif max_dim == 2:
             from flash_ph.h2 import h0_h1_h2
 
             merges, *found = h0_h1_h2(late)

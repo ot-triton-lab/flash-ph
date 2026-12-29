@@ -108,15 +108,25 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
             graph.near = ends.new_empty(0)
         search = search._replace(edges=search.edges._replace(faces=ends.new_empty(0)))
         search = search._replace(tree=search.tree.restore())
+
+    def columns(begin, end):
+        boundary = _flow(graph, ends, search, search.cells[begin:end])
+        return boundary[starts[boundary & LOW]]
+
+    killer = _killers(births, len(starts), len(search.cells), columns)
+    return merges, first, h1.intervals(search.edges.value[births], killer, search.value)
+
+
+def _killers(births: Tensor, rows: int, count: int, columns, *, compact=False) -> Tensor:
+    """Reduce prefixes of the projected columns until no H2 class survives."""
     killer = torch.full_like(births, -1)
     parts, done, more = [], 0, _FIRST + 2 * len(births)
-    # The first tetrahedra often end all classes, and later ones may have long boundaries.
-    while done < len(search.cells) and (killer < 0).any():
-        boundary = _flow(graph, ends, search, search.cells[done:done + more])
-        parts.append((done << 32) + boundary[starts[boundary & LOW]])
-        done, more = min(len(search.cells), done + more), 4 * more
-        killer = killing_triangles(births, torch.cat(parts), len(starts), done)
-    return merges, first, h1.intervals(search.edges.value[births], killer, search.value)
+    while done < count and (killer < 0).any():
+        end = min(count, done + more)
+        parts.append((done << 32) + columns(done, end))
+        done, more = end, 4 * more
+        killer = killing_triangles(births, torch.cat(parts), rows, done, compact=compact)
+    return killer
 
 
 def _settled(late: Late, graph: Graph, limit: float) -> bool:
