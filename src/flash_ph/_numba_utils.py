@@ -29,18 +29,19 @@ def _distance_tile(x, y, out):
 
 
 @njit(cache=True)
-def _distance_batch(x, axis, cutoff, i, j, source, target, length):
+def _distance_batch(x, key, window, cutoff, i, j, source, target, length):
     """Fill one batch and return its size and the first unvisited pair.
 
-    For axis >= 0 the points are ordered by x[:, axis]. Once the
-    separation exceeds the cutoff, every later point is too far away.
+    A nonempty key holds one ascending projection of the points. Once two
+    values differ by more than the window, every later point is too far away.
     Sum coordinate squares in order without reassociation or contraction.
     """
     n, d = x.shape
     used = 0
+    pruned = len(key) > 0
     while i < n - 1:
         while j < n:
-            if axis >= 0 and x[j, axis] - x[i, axis] > cutoff:
+            if pruned and key[j] - key[i] > window:
                 break
             squared = 0.0
             for k in range(d):
