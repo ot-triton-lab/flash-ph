@@ -120,6 +120,11 @@ def test_stream_bounds_and_fallback(force, monkeypatch):
         with pytest.raises(MemoryError, match="32-bit"):
             rips_persistence(x, math.inf, 2)
     with monkeypatch.context() as m:
+        m.setattr(stream, "_MAX_CHORDS", 0)
+        eye = torch.eye(3, device="cuda")
+        with pytest.raises(MemoryError, match="chords"):
+            rips_persistence(torch.cat((eye, -eye)), math.inf, 2)
+    with monkeypatch.context() as m:
         m.setattr(stream, "_MAX_ROOTS", 0)
         with pytest.raises(MemoryError, match="23-bit"):
             rips_persistence(x, math.inf, 2)
@@ -170,3 +175,24 @@ def test_growth_shortcut_requires_room(monkeypatch, force):
     assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 9.
     monkeypatch.setattr(planner, "_stream_budget", lambda _: 70)
     assert planner.next_h2_limit(late, 1., 10, sample, torch.empty(0), None) == 4.
+
+
+@cuda
+def test_batch_start_offsets_above_signed_int32(force, monkeypatch):
+    # Offset a small real batch as if 2^31 records had already been spilled.
+    # The records for each edge remain contiguous even with interleaved chords.
+    monkeypatch.setattr(stream, "_BATCH", 4096)
+    x = cloud("sphere", 40, 4, 5)
+    g = planner.build_h2_graph(Rips, x, math.inf)
+    count = len(g.length)
+    faces = g.order.new_empty((count, 2))
+    root = g.order.new_empty(count)
+    start = g.order.new_zeros((count, 2))
+    written = (1 << 31) + 31
+    tree = stream._batch(g, 0, faces, root, start, written)
+    indices = (start[:, 1] > 0).nonzero()[:, 0]
+    assert len(indices) and torch.all(start[indices, 0] < 0)
+    first = (start[indices, 0].long() & 0xFFFFFFFF) - written
+    last = first + start[indices, 1] - 1
+    assert torch.equal(tree[first, 0], indices.int())
+    assert torch.equal(tree[last, 0], indices.int())

@@ -21,6 +21,8 @@ from flash_ph.late import emit
 MAX_POINTS = 1 << 17
 _MAX_ROOTS = 1 << 22
 _MAX_ROWS = 1 << 32
+# Boundary keys reserve the sign bit and hold a 31-bit column number.
+_MAX_CHORDS = (1 << 31) - 1
 # Keep even a retry local to this many marked pairs.
 _BATCH = 1 << 21
 _INITIAL_RECORDS = 24
@@ -195,9 +197,11 @@ def search(g: CompactGraph, ends: Tensor, size: int) -> CellSearch:
         empty_values = g.length[:0]
         return CellSearch(EdgeSearch(faces, empty, empty_values), root, start,
                           empty, empty, empty_values)
-    roots = torch.cat(extra)
-    if len(roots) > _MAX_ROOTS:
+    if sum(map(len, chords)) > _MAX_CHORDS:
+        raise MemoryError("Too many H2 chords for signed boundary keys")
+    if sum(map(len, extra)) > _MAX_ROOTS:
         raise MemoryError("Too many triangles for signed 23-bit H2 parent indices")
+    roots = torch.cat(extra)
     at = torch.arange(len(roots), device=ends.device)
     first = EdgeSearch(faces, *number(g, ends, roots, at, lambda longest, *_: longest))
     cells = torch.cat(chords)
