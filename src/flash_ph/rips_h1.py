@@ -24,7 +24,7 @@ import triton
 
 from flash_ph.edges import free_bytes, lengths, pair_squares, squared
 from flash_ph.graph import Graph
-from flash_ph.h1 import Search, diagrams
+from flash_ph.h1 import Search
 from flash_ph.kernels import critical as kernels
 from flash_ph.kernels import late as late_kernels
 from flash_ph import late as shared
@@ -307,4 +307,6 @@ def _connected(late: Late, p: Tensor, q: Tensor) -> bool:
 
 def rips_h1(points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
     """Rips diagrams of the lengths below ``cutoff``, compared in float64."""
+    from flash_ph.automatic import diagrams
+
     return diagrams(Rips, points, squared(cutoff), max_dim)

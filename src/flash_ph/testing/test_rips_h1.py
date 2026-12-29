@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from flash_ph import graph, h1, rips_h1, rips_persistence
+from flash_ph import graph, planner, rips_h1, rips_persistence
 from flash_ph.edges import pair_squares, spatial_order
 from flash_ph.kernels import late as kernels
 from flash_ph.late import Late
@@ -42,7 +42,7 @@ def _ends(g):
 
 
 def _graph(x, r):
-    return h1._graph(Rips, x, squared(r))
+    return planner.build_graph(Rips, x, squared(r))
 
 
 def _check_links(g, found, nearest=True):
@@ -240,7 +240,7 @@ def test_cones_leave_room_for_rounding():
     x = torch.tensor([[0] * 5, [h, d, 1, 0, 1], [h, d, 1, 1, 0],
                       [0, 0, t, 2 * t, -t * (1 - 2. ** -14)]], device="cuda")
     late = Late(Rips, x, 9.)
-    graph = h1._graph(Rips, x, 1.)
+    graph = planner.build_graph(Rips, x, 1.)
     left = torch.cat([pairs for pairs, _ in late.open_pairs(graph, 1., INF, owner=True)]).tolist()
     links = {(p, q): rips_h1._connected(late, *torch.tensor([p, q], device="cuda").int().split(1))
              for p, q in ((0, 1), (0, 2), (1, 2), (1, 3), (2, 3))}

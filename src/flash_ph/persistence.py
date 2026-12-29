@@ -199,7 +199,7 @@ def cech_persistence(
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")
     from flash_ph.cech import Cech
-    from flash_ph.h1 import diagrams
+    from flash_ph.automatic import diagrams
 
     # Repeated points meet at radius 0, also if this square underflows.
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0

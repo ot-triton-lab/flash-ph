@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import cech, cech_persistence, edges, h1, rips_persistence
+from flash_ph import cech, cech_persistence, edges, planner, rips_persistence
 from flash_ph.cech import Cech
 from flash_ph.edges import pair_squares
 from flash_ph.late import Late
@@ -91,7 +91,7 @@ def test_edges_and_triangles_match_their_definition(monkeypatch, name, share, ax
     for d in (2, 3, 6):
         x = cloud(name, 28, d, d).unique(dim=0)
         limit = INF if share == 1 else float(torch.pdist(x.double()).quantile(share)) ** 2
-        graph = h1._graph(Cech, x, limit)
+        graph = planner.build_graph(Cech, x, limit)
         E = len(graph.length)
         faces, triangles, ball = Cech.search(graph, limit, E + 1)
         ends = [tuple(ab) for ab in graph.ends(slice(E)).tolist()]
@@ -125,7 +125,7 @@ def test_balls_that_float32_cannot_order(monkeypatch, most):
     monkeypatch.setattr(cech, "_MOST", most)
     for seed in range(4):
         x = cloud("round", 120, 2 + seed, seed)
-        graph = h1._graph(Cech, x, INF)
+        graph = planner.build_graph(Cech, x, INF)
         triangles, value = Cech.search(graph, INF, len(graph.length) + 1)[1:]
         acute = value > graph.length[triangles[:, 0].long()] * (1 + 1e-5)
         assert int(acute.sum()) < 5000 < 120 * 119 * 118 // 24
@@ -324,15 +324,15 @@ def test_edges_of_very_different_length():
     assert h0[:, 1].tolist() == [2 ** -42, 2 ** -42, .5, 2. ** 99, INF] and not len(h1_)
     for n in range(6, 40, 3):
         y = torch.cat((x, 2. ** 100 * (1 + torch.arange(1, n - 4.).cuda()[:, None] / 64)))
-        graph = h1._graph(Cech, y, INF)
+        graph = planner.build_graph(Cech, y, INF)
         E = len(graph.length)
         faces = Cech.search(graph, INF, E + 1).faces[:E]
         assert (faces.amax(1) < torch.arange(E).cuda()).all()
 
 
 def _start_small(monkeypatch, *first):
-    monkeypatch.setattr(h1, "_TRIAL", 1)
-    monkeypatch.setattr(h1, "_FIRST", first)
+    monkeypatch.setattr(planner, "TRIAL_PAIRS", 1)
+    monkeypatch.setattr(planner, "_FIRST", first)
 
 
 def test_very_distant_point(monkeypatch):
@@ -369,8 +369,8 @@ def test_limit_does_not_pass_the_cutoff(monkeypatch):
     x[-1, 1] = 1
     x[-1, 6] = 2 ** -20
     r = .5 * (1 + 2 ** -43)
-    expected, limits, build = cech_persistence(x, r), [], h1._graph
-    monkeypatch.setattr(h1, "_graph", lambda *a: limits.append(a[2]) or build(*a))
+    expected, limits, build = cech_persistence(x, r), [], planner.build_graph
+    monkeypatch.setattr(planner, "build_graph", lambda *a: limits.append(a[2]) or build(*a))
     _start_small(monkeypatch, 1, 1)
     found = cech_persistence(x, r)
     assert limits and all(limit <= 4 * r * r for limit in limits)
@@ -388,7 +388,7 @@ def test_triangle_just_below_the_cutoff():
     x[3, 1] = -.99975
     r = 1.0000027
     late = Late(Cech, x[edges.spatial_order(x)], 4 * r * r)
-    graph = h1._graph(Cech, late.points, 2.2)
+    graph = planner.build_graph(Cech, late.points, 2.2)
     (pairs, square), = late.open_pairs(graph, 2.2 * .75, INF, owner=True)
     ball = Cech.late_triangles(late, pairs)[1]
     assert square.max() == pair_squares(x, *x.new_tensor([[0], [1]]).int()) and len(ball) == 1

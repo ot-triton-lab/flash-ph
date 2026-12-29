@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import cech_h2, cech_persistence, graph, h1, h2
+from flash_ph import cech_h2, cech_persistence, graph, h1, h2, planner
 from flash_ph.cech import Cech
 from flash_ph.late import Late
 from flash_ph.testing.reference import CLOUDS, INF, bars, cloud, exact_complex, full_complex
@@ -154,7 +154,7 @@ def test_projection(n, d, limit):
     In the larger cloud, some parents have longer edges to a triangle than its own.
     """
     x = cloud("uniform", n, d, 1)
-    g = h1._graph(Cech, x, limit)
+    g = planner.build_graph(Cech, x, limit)
     E = len(g.length)
     ends = g.ends(slice(E))
     search = cech_h2.search(g, ends, limit, E + 1)
@@ -230,8 +230,8 @@ def test_stop(monkeypatch):
         live.append(int(result[2][:, 1].isinf().sum()))
         return result
 
-    monkeypatch.setattr(h1, "_TRIAL", 32)
-    monkeypatch.setattr(h1, "_FIRST", (64, 5))
+    monkeypatch.setattr(planner, "TRIAL_PAIRS", 32)
+    monkeypatch.setattr(planner, "_FIRST", (64, 5))
     monkeypatch.setattr(h2, "_reduce", traced)
     assert bars(cech_persistence(x, INF, 2)) == expected
     assert sizes == sorted(set(sizes)) and sizes[-1] < len(x) * (len(x) - 1) // 2

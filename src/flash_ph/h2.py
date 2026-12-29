@@ -20,7 +20,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from flash_ph import h1
+from flash_ph import h1, planner
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.edges import pair_squares
 from flash_ph.graph import Graph, build
@@ -128,15 +128,15 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
     kind, n, E = late.kind, late.n, len(graph.length)
     pairs = n * (n - 1) // 2
-    few = kind.lune and pairs <= min(h1._LARGE, _WHOLE * E, h1._room(late.points))
-    most = 2 * pairs if few else _SEARCH * h1.blocks_for(4 * E, n)
+    few = kind.lune and pairs <= min(planner.LARGE_PAIRS, _WHOLE * E, planner.edge_budget(late.points))
+    most = 2 * pairs if few else _SEARCH * planner.blocks_for(4 * E, n)
     found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
     if found is not None or not few:
         return found is not None and not len(found[1])
     # On closed surfaces, the links of long pairs are wide and have no centre. Then the search
     # for H1 in a graph of all pairs is faster, with rows of bits. Later edges must have the
     # order in which the critical ones were found, by float64 squares. It differs for equal ones.
-    whole = build(h1._tiles(late.points, late.cutoff), late.points,
+    whole = build(planner.tiles(late.points, late.cutoff), late.points,
                   lambda i, j: pair_squares(late.points, i, j, late.cutoff))
     later, length = whole.length[E:], kind.value(whole.length)
     if (later[1:] == later[:-1]).any() or length[-1:].isinf().any():
@@ -156,17 +156,14 @@ def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
         # A union of balls in the plane has no H2.
         merges, first = h1.h0_h1(late)
         return merges, first, first[:0]
-    limit, tail, square, lengths, graph = h1._first_limit(late)
+    limit, tail, square, lengths, graph = planner.initial_graph(late)
     while True:
-        graph = graph or h1._graph(kind, points, limit)
+        graph = graph or planner.build_graph(kind, points, limit)
         result = _reduce(graph, limit, late, tail, kind.value(square))
         alive = result[2][result[2][:, 1].isinf(), 0]
         if limit == cutoff or not len(alive) and _settled(late, graph, limit):
             return result
-        more = lengths.quantile(4 * len(graph.length))
-        if len(alive) and kind.square(float(alive.max())) < limit / 4:
-            # A sample may tell when classes die that started long ago.
-            more = max(more, h1.last_death(kind, points, cutoff, h0_h1_h2))
-        limit, graph = min(more, cutoff) if more > limit else cutoff, None
+        limit = planner.next_h2_limit(late, limit, len(graph.length), lengths, alive, h0_h1_h2)
+        graph = None
         keep = square >= limit
         tail, square = tail[keep], square[keep]

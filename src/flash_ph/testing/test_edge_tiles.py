@@ -162,18 +162,18 @@ def test_many_pairs_at_the_cutoff(device, monkeypatch, boxes, budget):
 @cuda
 def test_excluded_pairs_need_no_memory(monkeypatch):
     """Only pairs whose rounded square is below that of the cutoff count as edges."""
-    from flash_ph import cech_persistence, h1, rips_persistence
+    from flash_ph import cech_persistence, planner, rips_persistence
 
     x = torch.eye(8).repeat_interleave(4, 0)
     x = torch.cat((x, torch.arange(4.).repeat(8)[:, None] * 2. ** -42), 1).cuda()
     monkeypatch.setattr(edges, "_MAX_UNCLEAR", 0)
-    monkeypatch.setattr(h1, "_LARGE", 0)
-    monkeypatch.setattr(h1, "_room", lambda points: 64)
+    monkeypatch.setattr(planner, "LARGE_PAIRS", 0)
+    monkeypatch.setattr(planner, "edge_budget", lambda points: 64)
     half = math.sqrt(2) / 2
     for h0, _ in (rips_persistence(x, math.sqrt(2)), cech_persistence(x, math.nextafter(half, 0))):
         assert int(h0[:, 1].isinf().sum()) == 8
     # The square of this diameter is above 2, but not its root.
-    monkeypatch.setattr(h1, "_room", lambda points: 496)
+    monkeypatch.setattr(planner, "edge_budget", lambda points: 496)
     assert int(cech_persistence(x, half)[0][:, 1].isinf().sum()) == 1
 
 
