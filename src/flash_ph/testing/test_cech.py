@@ -230,7 +230,7 @@ def test_ball_values_are_rounded_once():
         t = a + b - c
         return float(c + c * t * t / (4 * a * b - t * t) if t > 0 else c)
 
-    found = cech._ball_values(*torch.from_numpy(sides.T.copy()).cuda())
+    found = cech.ball_values(*torch.from_numpy(sides.T.copy()).cuda())
     assert found.tolist() == [exact(*row) for row in sides.tolist()]
 
 

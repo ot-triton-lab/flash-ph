@@ -14,14 +14,13 @@ have a parent. ALGORITHM.md has the proofs and the margins for rounding.
 from __future__ import annotations
 
 from itertools import combinations
-import math
 
 import torch
 from torch import Tensor
 import triton
 
 from flash_ph import h1
-from flash_ph.cech import Cech, _ball_values, margin
+from flash_ph.cech_geometry import ball_values, margin, radius
 from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import cech_h2 as kernels
@@ -113,7 +112,7 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         more = torch.stack((e[row], x[row], y), 1)[joined]
         tetra = torch.cat((tetra[~whole], more))
     at = (tree[:, 2] < 0).nonzero()[:, 0]
-    first = h1.Search(faces, *number(graph, ends, tree, at, _ball_values))
+    first = h1.Search(faces, *number(graph, ends, tree, at, ball_values))
 
     values = graph.length.new_empty(len(tetra))
     if len(tetra):
@@ -123,7 +122,7 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
             LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
         # Integers decide near the cutoff, and near the middle between two float32 radii.
         low, high = values * (1 - 1e-12), values * (1 + 1e-12)
-        unsure = (low < limit) & (limit <= high) | (Cech.unit(low) < Cech.unit(high))
+        unsure = (low < limit) & (limit <= high) | (radius(low) < radius(high))
         near = (unsure & (face < limit)).nonzero()[:, 0]
         for part in near.split(1 << 12) if len(near) else ():
             corners = torch.cat((ends[tetra[part, 0]], tetra[part, 1:]), 1)

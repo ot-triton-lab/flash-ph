@@ -15,14 +15,13 @@ ALGORITHM.md has the proofs.
 """
 from __future__ import annotations
 
-from typing import NamedTuple
-
 import torch
 from torch import Tensor
 
 from flash_ph import h1, planner
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.edges import pair_squares
+from flash_ph.geometry import CellSearch as Search
 from flash_ph.graph import Graph, build
 from flash_ph.kernels import h2 as kernels
 from flash_ph.late import Late
@@ -36,23 +35,6 @@ _FIRST = 512
 _SEARCH = 16
 # Largest number of pairs for each edge of the graph if all of them are searched at once.
 _WHOLE = 32
-
-
-class Search(NamedTuple):
-    """Result for the edges of a graph, with ``h1.Search`` as ``edges``.
-
-    ``root`` is the parent of the triangles on an edge that have no row in ``tree``, or
-    -1. ``start`` has the first row of each edge and their number. A row is an edge, the
-    third point of a triangle and its parent, or the complement of its number in
-    ``edges.triangles``. ``cells`` are tetrahedra, as an edge and two points, with
-    ascending values.
-    """
-    edges: h1.Search
-    root: Tensor
-    start: Tensor
-    tree: Tensor
-    cells: Tensor
-    value: Tensor
 
 
 def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple[Tensor, Tensor]:

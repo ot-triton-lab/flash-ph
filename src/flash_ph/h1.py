@@ -26,6 +26,7 @@ from torch import Tensor
 
 from flash_ph import planner
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
+from flash_ph.geometry import EdgeSearch as Search
 from flash_ph.boruvka import spanning_forest
 from flash_ph.graph import Graph
 from flash_ph.kernels import gradient as kernels
@@ -40,18 +41,6 @@ _SOME = 1 << 12
 # and those held at once if triangles need more.
 _SLOTS = 32
 _MAX_ENTRIES = 1 << 27
-
-
-class Search(NamedTuple):
-    """Result for the edges of a graph.
-
-    Row e of ``faces`` has the edges from the ends of e to a witness, or -1 for a critical
-    edge. The needed triangles are rows of edges, the longest one first, with ascending
-    values.
-    """
-    faces: Tensor
-    triangles: Tensor
-    value: Tensor
 
 
 def boundaries(faces: Tensor, triangles: Tensor) -> Tensor:

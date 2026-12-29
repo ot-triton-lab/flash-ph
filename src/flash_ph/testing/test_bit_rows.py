@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from flash_ph import rips_h1
+from flash_ph import rips_bits
 
 
 @pytest.mark.parametrize("held", [4, 160])
@@ -16,12 +16,12 @@ def test_adjacency_prefixes(monkeypatch, held, rejected):
     order = torch.randperm(len(i), generator=torch.Generator().manual_seed(37), dtype=torch.int32)
     end = len(i) - rejected
     graph = SimpleNamespace(n=n, i=i, j=j, order=order, length=torch.empty(end))
-    monkeypatch.setattr(rips_h1, "_BIT_GRAPHS", held)
+    monkeypatch.setattr(rips_bits, "_BIT_GRAPHS", held)
     place = order.argsort()
     columns = torch.arange(n)
     expected = torch.zeros((n, n), dtype=torch.bool)
     count = 0
-    for edges, index, bits in rips_h1.bit_rows(graph):
+    for edges, index, bits in rips_bits.bit_rows(graph):
         assert len(edges) == len(index)
         assert (index[1:] >= index[:-1]).all()
         for k, matrix in enumerate(bits):

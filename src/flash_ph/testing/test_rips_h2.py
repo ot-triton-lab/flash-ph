@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from flash_ph import graph, h1, h2, rips_h1, rips_h2, rips_persistence
+from flash_ph import graph, h1, h2, rips_bits, rips_h2, rips_persistence
 from flash_ph.edges import pair_squares
 from flash_ph.rips_h1 import Rips
 from flash_ph import planner
@@ -101,8 +101,8 @@ def test_wide_link():
 def _use_bits(monkeypatch, held=128):
     """Search all links with rows of bits, with some matrices at a time."""
     monkeypatch.setattr(rips_h2, "_BIT_WORK", 0)
-    monkeypatch.setattr(rips_h1, "_BIT_FIRST", 2)
-    monkeypatch.setattr(rips_h1, "_BIT_GRAPHS", held)
+    monkeypatch.setattr(rips_bits, "FIRST", 2)
+    monkeypatch.setattr(rips_bits, "_BIT_GRAPHS", held)
 
 
 def _search(points):
@@ -371,8 +371,8 @@ def test_sample_batch_reuse_and_retry(monkeypatch, held):
     points = torch.cat((eye, -eye))
     expected = full_complex("rips", points.cpu(), math.inf, 2)
     _use_bits(monkeypatch, held)
-    monkeypatch.setattr(rips_h1, "_BIT_FIRST", 1)
-    monkeypatch.setattr(rips_h1, "_BIT_RATIO", 1.25)
+    monkeypatch.setattr(rips_bits, "FIRST", 1)
+    monkeypatch.setattr(rips_bits, "RATIO", 1.25)
     monkeypatch.setattr(rips_h2, "_MANY", 0)
     monkeypatch.setattr(rips_h2, "_SAMPLE", 3)
     builds, capacities = [], []
