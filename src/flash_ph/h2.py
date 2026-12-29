@@ -99,7 +99,8 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
     starts = torch.ones_like(search.edges.value, dtype=torch.bool)
     starts[pairs.killer[pairs.killer >= 0]] = False
     births = starts.nonzero()[:, 0]
-    if isinstance(search.tree, HostForest):
+    # _killers only requests projected columns when both axes are nonempty.
+    if isinstance(search.tree, HostForest) and len(births) and len(search.cells):
         # An intermediate prefix still needs length and near for the late search.
         # On the last graph free them before restoring the parent records.
         del pairs

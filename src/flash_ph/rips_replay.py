@@ -74,20 +74,15 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
     return words, torch.cat(parts) if parts else words.new_empty((0, 3))
 
 
-def _decode(g: CompactGraph, words: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """Recover the H1 witness in edge orientation order and the inactive cache rows."""
+def _witnesses(g: CompactGraph, words: Tensor) -> Tensor:
+    """Recover both edges of each H1 witness in the selected orientation."""
     count = len(words)
     faces = words.new_empty((count + 1, 2))
-    root = words.new_empty(count)
-    state = words.new_empty((count, 2))
     for start in range(0, count, _BATCH):
         # choice also has entries for candidates outside the strict cutoff.
         section = slice(start, min(start + _BATCH, count))
         p, q = g.endpoints[section].T
         center = (words[section] & _VERTEX_MASK) - 1
-        root[section] = center
-        state[section, 0] = 0
-        state[section, 1] = -((words[section] >> 17) & 32767)
         on = center >= 0
         v = center.clamp_min(0)
         a, b = g.ranks(p.contiguous(), v), g.ranks(q.contiguous(), v)
@@ -97,7 +92,19 @@ def _decode(g: CompactGraph, words: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         swap = (g.choice[section].int() & 1) != 0
         faces[section, 0] = torch.where(on, torch.where(swap, b, a), -1)
         faces[section, 1] = torch.where(on, torch.where(swap, a, b), -1)
-    return faces, root, state
+    return faces
+
+
+def _link_state(words: Tensor) -> tuple[Tensor, Tensor]:
+    """Expand replay metadata only after releasing the H1 working set."""
+    root = words.new_empty(len(words))
+    state = words.new_empty((len(words), 2))
+    for begin in range(0, len(words), _BATCH):
+        part = slice(begin, begin + _BATCH)
+        root[part] = (words[part] & _VERTEX_MASK) - 1
+        state[part, 0] = 0
+        state[part, 1] = -((words[part] >> 17) & 32767)
+    return root, state
 
 
 class _Links(NamedTuple):
@@ -285,7 +292,7 @@ def _solve(g: CompactGraph):
     keys, order = ((extra[:, 0].long() << 32) | extra[:, 1]).sort()
     labels = extra[order, 2].contiguous()
     del extra, order
-    faces, root, state = _decode(g, words)
+    faces = _witnesses(g, words)
     search = h1.Search(faces, triangles, values)
     pairs = h1.pair_edges(g, ends.new_empty((0, 2)), values.new_empty(0), search)
     first = h1.intervals(pairs.birth, pairs.killer, pairs.value)
@@ -295,9 +302,11 @@ def _solve(g: CompactGraph):
     births = starts.nonzero()[:, 0]
     death = g.length[cells[:, 0]]
     g.length = g.length.new_empty(0)
-    del search, faces, triangles, pairs, words, starts
+    del search, faces, triangles, pairs, starts
     killer = torch.full_like(births, -1)
     if len(births) and len(cells):
+        root, state = _link_state(words)
+        del words
         mapping = root.new_zeros(len(values))
         mapping[births] = torch.arange(1, len(births) + 1, device=root.device, dtype=torch.int32)
         links = _Links(g, root, state, keys, labels, mapping)

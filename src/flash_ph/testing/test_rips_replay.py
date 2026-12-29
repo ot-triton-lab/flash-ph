@@ -102,7 +102,8 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     g = build()
     monkeypatch.setattr(replay, "_BATCH", 31)
     words, records = replay._scan(g)
-    faces, root, state = replay._decode(g, words)
+    faces = replay._witnesses(g, words)
+    root, state = replay._link_state(words)
     assert torch.equal(root, z.root) and torch.equal(faces[:-1], z.edges.faces[:-1])
     assert torch.equal(-state[:, 1], z.start[:, 1])
     extra = records[records[:, 0] >= 0]
@@ -141,3 +142,11 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     full = h2._flow(ref, ends, z._replace(tree=table), cells)
     projected = replay._block(cache, cells, 8) - 1
     assert torch.equal(projected, full)
+
+
+def test_link_state_signed_word_and_short_batch(monkeypatch):
+    monkeypatch.setattr(replay, "_BATCH", 2)
+    words = torch.tensor([0, (7 << 17) | 3, -1], dtype=torch.int32)
+    root, state = replay._link_state(words)
+    assert root.tolist() == [-1, 2, 131070]
+    assert state.tolist() == [[0, 0], [0, -7], [0, -32767]]

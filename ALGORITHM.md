@@ -751,7 +751,9 @@ the vertex and 23 signed bits for its parent. If more than $2^{22}$ extra
 roots need complemented triangle IDs, the GPU widens the high byte to an
 int32 on restore, giving eight bytes per record.
 The batch offsets are accumulated as unsigned 32-bit indices. After H1,
-the solver releases its face array before restoring the packed parents.
+a projection needs both a surviving H2 birth row and a chord column.
+If either set is empty, the solver skips the transfer back to the device.
+Otherwise it releases the H1 face array before restoring the packed parents.
 Their offsets still refer to the original order, so a projected boundary
 can follow a parent from any batch. If the graph can still grow, the solver
 retains the neighbour lists needed for the late search.
@@ -769,7 +771,13 @@ integers. For $E$ true edges, $R$ extra roots and $C$ chords the data
 passed from scan to decode occupy $4E + 12(R+C)$ bytes before allocator
 overhead. This is only one part of device memory.
 
-The root gives both witness edges for H1. The first scan and replay use
+For H1, the solver reads the root from each decision word in batches to
+recover both witness edges. It keeps the words until the H1 face and
+boundary buffers have been released. Only if H2 projection is needed
+does it then allocate the root array ($4E$ bytes) and parent range table
+($8E$ bytes), decode the words and release them.
+
+The first scan and replay use
 the same ordered neighbours, edge orientation, program width, insertion
 order and parent selection. The traversal of attachment components emits
 chords without changing these choices. Omitting that traversal during
