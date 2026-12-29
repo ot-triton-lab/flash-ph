@@ -77,7 +77,7 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
             second = tl.max(tl.where(member & (lane == pick), qv, -1), 0)
         tl.store(FACES + 2 * e, first)
         tl.store(FACES + 2 * e + 1, second)
-    return e, start, v, member, todo, initial, count, tried
+    return e, start, v, member, todo, initial, count, tried, root
 
 
 @triton.jit
@@ -85,13 +85,30 @@ def sample_roots(ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bl
                  COUNTS, WIDTH: tl.constexpr, TRIALS: tl.constexpr):
     """Only count vertices outside the first and best stars. No forests or chords."""
     i = tl.program_id(0)
-    _, _, _, _, _, initial, best, tried = _star(
+    _, _, _, _, _, initial, best, tried, _ = _star(
         ROWS + 4 * i, tl.arange(0, WIDTH), NEAR, NEAR_RANK, LENGTH,
         TABLE, SIDES, PTR, NBR, RANK, blocks, steps, None, None, True, TRIALS)
     tl.store(COUNTS + 3 * i, initial)
     tl.store(COUNTS + 3 * i + 1, best)
     # Charge the full budget if a small link runs out of candidates.
     tl.store(COUNTS + 3 * i + 2, tried - 1)
+
+
+@triton.jit
+def _insert(lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR, NBR, RANK,
+            blocks, steps, e, WIDTH: tl.constexpr, LOOKUP: tl.constexpr):
+    """Identical vertex and parent choice for the first scan and every replay."""
+    # Tried vertices have no neighbour in the forest. Inserting one
+    # of their neighbours makes them eligible again.
+    i, fresh = _pick(lane, todo & ~tried, todo, WIDTH)
+    x = tl.load(NEAR + start + i)
+    joined = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, x, v, member, LOOKUP) < e
+    rest = seen & joined
+    at = tl.min(tl.where(rest, lane, WIDTH), 0)
+    add = (at < WIDTH) | ~fresh
+    tried = tl.where(add, tried & ~joined, tried | (lane == i))
+    parent = tl.load(NEAR + start + at, at < WIDTH, x)
+    return i, x, tried, rest, at, add, parent
 
 
 @triton.jit
@@ -106,34 +123,33 @@ def link_forest(
     the root have it as parent. START gives the first row and count of exceptions
     in OUT, (edge, vertex, parent), with further roots their own parents. A row
     (~edge, x, y) is a chord. The fundamental cycles of the chords span link H1.
+
+    For replay, FACES and START are None. Store one decision word per edge
+    in ROOT and emit only extra roots and chords. H1 witnesses are decoded later.
     """
     lane = tl.arange(0, WIDTH)
     row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
-    e, start, v, member, todo, _, count, _ = _star(
+    e, start, v, member, todo, _, count, _, root = _star(
         row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
         FACES, ROOT, LOOKUP, TRIALS)
+    if START is None:
+        word = (count.to(tl.uint32) << 17) | (root + 1).to(tl.uint32)
+        tl.store(ROOT + e, word.to(tl.int32, bitcast=True))
     seen = member & ~todo
     if count > 0:
-        slot = tl.atomic_add(COUNT, count.to(tl.int64))
-        tl.store(START + 2 * e, slot)
-        tl.store(START + 2 * e + 1, count)
+        if START is not None:
+            slot = tl.atomic_add(COUNT, count.to(tl.int64))
+            tl.store(START + 2 * e, slot)
+            tl.store(START + 2 * e + 1, count)
         tried = tl.zeros([WIDTH], tl.int1)
         left = count
         while left > 0:
-            # Tried vertices have no neighbour in the forest. Inserting one
-            # of their neighbours makes them eligible again.
-            i, fresh = _pick(lane, todo & ~tried, todo, WIDTH)
-            x = tl.load(NEAR + start + i)
-            joined = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, x, v, member, LOOKUP) < e
-            rest = seen & joined
-            at = tl.min(tl.where(rest, lane, WIDTH), 0)
-            add = (at < WIDTH) | ~fresh
-            tried = tl.where(add, tried & ~joined, tried | (lane == i))
-
+            i, x, tried, rest, at, add, parent = _insert(
+                lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR,
+                NBR, RANK, blocks, steps, e, WIDTH, LOOKUP)
             # One edge per component of the attachment. Along a path each
             # omitted edge is a sum of the retained edge and older edges,
             # modulo the boundaries of triangles on x.
-            parent = tl.load(NEAR + start + at, at < WIDTH, x)
             front = lane == at
             rest = rest & ~front
             live = tl.max(rest.to(tl.int32), 0) > 0
@@ -150,11 +166,19 @@ def link_forest(
                 front = (front | (rest & near)) & (lane != j)
                 rest = rest & ~front & (lane != j)
                 live = tl.max(rest.to(tl.int32), 0) > 0
-            if add & (slot < capacity):
-                tl.store(OUT + 3 * slot, e)
-                tl.store(OUT + 3 * slot + 1, x)
-                tl.store(OUT + 3 * slot + 2, parent)
-            slot += add.to(tl.int64)
+            if START is None:
+                if add & (x == parent):
+                    item = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
+                    if item < capacity:
+                        tl.store(OUT + 3 * item, e)
+                        tl.store(OUT + 3 * item + 1, x)
+                        tl.store(OUT + 3 * item + 2, x)
+            else:
+                if add & (slot < capacity):
+                    tl.store(OUT + 3 * slot, e)
+                    tl.store(OUT + 3 * slot + 1, x)
+                    tl.store(OUT + 3 * slot + 2, parent)
+                slot += add.to(tl.int64)
             left -= add.to(tl.int32)
             seen = seen | ((lane == i) & add)
             todo = todo & ~seen

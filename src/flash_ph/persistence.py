@@ -16,7 +16,7 @@ from flash_ph.rips import (
 )
 
 _VERTEX_PACK_BITS = 16
-_VALID_BACKENDS = ("auto", "gpu", "giotto")
+_VALID_BACKENDS = ("auto", "gpu", "giotto", "replay")
 
 
 def _validate_dim(max_dim) -> int:
@@ -74,13 +74,17 @@ def rips_persistence(
         With H2, distant clusters need one. All other backends need a sparse graph.
     max_dim : int
         0 (H0 only), 1 (H0 + H1), or 2 (H0 + H1 + H2). Default 1.
-        Explicit CUDA backends require n < 65536 for H2.
+        The 'gpu' and 'giotto' CUDA backends require n < 65536 for H2.
     backend : str
         On CUDA, ``'auto'`` (default) searches edge links on the GPU and
         reduces the remaining boundaries on the GPU and CPU. ``'giotto'``
         collapses edges on the GPU, then reduces with giotto-ph.
         Use ``'gpu'`` for Triton link scans and sparse GPU reduction
-        through H2. CPU diagrams use giotto-ph throughout.
+        through H2. With a finite cutoff and CUDA H2, 'replay' reconstructs
+        link parents on demand. It requires fewer than 131072 distinct points,
+        fewer than 2^29 marked pairs and a maximum degree below 32768.
+        Very sparse inputs without a tile index use the ordinary H2 path.
+        CPU diagrams use giotto-ph throughout.
 
     Returns
     -------
@@ -102,7 +106,10 @@ def rips_persistence(
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
     max_edge_length = _validate_cutoff(max_edge_length)
-    points = _prepare_rips_points(points, max_dim, auto=backend == "auto")
+    points = _prepare_rips_points(points, max_dim, auto=backend in ("auto", "replay"))
+    if backend == "replay" and (
+            not points.is_cuda or max_dim != 2 or max_edge_length == float("inf")):
+        raise ValueError("Replay requires CUDA points, max_dim=2 and a finite cutoff")
     max_dim = int(max_dim)
     device = points.device
     n = points.shape[0]
@@ -122,6 +129,14 @@ def rips_persistence(
             torch.empty(0, 2, dtype=torch.float32, device=device)
             for _ in range(max_dim)
         ]
+
+    if backend == "replay":
+        from flash_ph.automatic import diagrams
+        from flash_ph.edges import squared
+        from flash_ph.rips_h1 import Rips
+
+        with torch.cuda.device(device):
+            return diagrams(Rips, points, squared(max_edge_length), max_dim, replay=True)
 
     if device.type == "cuda" and backend == "auto":
         from flash_ph.rips_h1 import rips_h1

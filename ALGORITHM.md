@@ -756,6 +756,48 @@ Their offsets still refer to the original order, so a projected boundary
 can follow a parent from any batch. If the graph can still grow, the solver
 retains the neighbour lists needed for the late search.
 
+### Reconstructing link parents
+
+The optional `replay` backend uses one complete graph below a finite Rips
+cutoff. It skips prefix growth. Graphs too sparse to index by tiles use
+the ordinary solver. The scan chooses a star using up to eight candidates
+and runs in batches of at most $2^{20}$ marked pairs. One 32-bit word
+per true edge stores the first root plus one (zero for an empty link)
+and the number of vertices outside its closed star. Ordinary parent rows
+are discarded. Extra roots and chords each need a triple of 32-bit
+integers. For $E$ true edges, $R$ extra roots and $C$ chords the data
+passed from scan to decode occupy $4E + 12(R+C)$ bytes before allocator
+overhead. This is only one part of device memory.
+
+The root gives both witness edges for H1. The first scan and replay use
+the same ordered neighbours, edge orientation, program width, insertion
+order and parent selection. The traversal of attachment components emits
+chords without changing these choices. Omitting that traversal during
+reconstruction therefore gives the same forest by induction on insertions.
+Each extra root is looked up by edge rank and opposite vertex to recover its
+original triangle number. Only after this step does a positive count
+publish the reconstructed range to subsequent kernels on the same stream.
+
+At most $2^{24}$ triples and as many index entries are cached. A miss
+rebuilds all exceptional parents on the requested edge. If a layer needs
+too many links at once, split the unresolved queries and retain answers
+by value through eviction. With $M$ marked pairs, ordered neighbours and
+orientation codes take another $10M$ bytes through projection, and extra
+root keys and labels take $12R$ bytes. Keeping these arrays can exceed the
+size of a packed forest on inputs with few exceptional parents.
+
+Project up to $2^{14}$ chord columns together. A pending key contains a
+local column, an edge rank and a vertex in 17, 29 and 17 bits. Projecting
+a matched triangle is linear over the binary field, so equal pending
+triangles in a column may cancel after every layer. Terminal hits cancel
+again across depths. Only rows that start H2 are retained. The sorted
+keys are mapped back to global column order before reducing each prefix.
+A layer over $2^{22}$ entries triggers a smaller batch. For one column the
+limit can double subject to available memory and index widths. If it
+still cannot fit, the solver raises `MemoryError`. The retained graph,
+temporary layers, all emitted cells, output keys and reduction fill are
+separate constraints. The cache bound alone gives no guarantee of success.
+
 ### CPU Memory
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.

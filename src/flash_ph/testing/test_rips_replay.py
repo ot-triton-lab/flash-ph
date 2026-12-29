@@ -1,0 +1,143 @@
+"""The opt-in parent replay path, including checks before global reduction."""
+import math
+
+import pytest
+import torch
+
+from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph._h1_pairs import killing_triangles
+from flash_ph.rips_h1 import Rips
+from flash_ph.testing.reference import bars, cloud, full_complex
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def test_layout_and_sentinels():
+    replay._check_layout(2**17 - 1, 2**29 - 1, 32767)
+    with pytest.raises(ValueError, match="131072"):
+        replay._check_layout(2**17, 0, 0)
+    with pytest.raises(MemoryError, match="edges"):
+        replay._check_layout(5, 2**29, 10)
+    with pytest.raises(MemoryError, match="degree"):
+        replay._check_layout(65536, 1, 32768)
+    word = torch.tensor([0, -1], dtype=torch.int32)
+    assert ((word & replay._VERTEX_MASK) - 1).tolist() == [-1, 131070]
+    assert ((word >> 17) & 32767).tolist() == [0, 32767]
+
+
+def test_replay_requires_cuda():
+    with pytest.raises(ValueError, match="CUDA"):
+        rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")
+
+
+@pytest.mark.parametrize("width", [1, 4, 120])
+def test_numbered_rows(width):
+    rows = torch.arange(7)
+    columns = torch.arange(width)
+    # Some columns tie on the largest birth, exercising reduction after projection.
+    c, r = torch.where((columns[:, None] + 2 * rows[None, :]) % 5 < 3)
+    keys = c << 32 | r
+    direct = killing_triangles(rows, keys, len(rows), width)
+    assert torch.equal(killing_triangles(rows, keys, len(rows), width, compact=True), direct)
+
+
+@cuda
+def test_explicit_scope():
+    x = torch.eye(3, device="cuda")
+    with pytest.raises(ValueError, match="finite cutoff"):
+        rips_persistence(x, math.inf, 2, backend="replay")
+    with pytest.raises(ValueError, match="max_dim=2"):
+        rips_persistence(x, 2., 1, backend="replay")
+
+
+@cuda
+@pytest.mark.parametrize("kind,n,d,r", [
+    ("sphere", 44, 3, 1.6), ("grid", 34, 4, math.sqrt(5)),
+    ("grid", 34, 4, math.nextafter(math.sqrt(5), math.inf)),
+    ("normal", 25, 5, 2.85), ("near-grid", 28, 3, 3.),
+    ("clusters", 38, 6, .4), ("uniform", 24, 65, 4.),
+    ("line", 20, 3, 0.), ("line", 20, 1, 1e-12),
+])
+def test_replay_against_all_simplices(monkeypatch, kind, n, d, r):
+    x = cloud(kind, n, d, 3)
+    x = torch.cat((x, x[:2])).requires_grad_()
+    monkeypatch.setattr(replay, "_BATCH", 43)
+    monkeypatch.setattr(replay, "_COLUMNS", 3)
+    monkeypatch.setattr(replay, "_SLOTS", 96)
+    ref = full_complex("rips", x.detach(), r / 2, max_dim=2)
+    result = rips_persistence(x, r, 2, backend="replay")
+    assert all(not v.requires_grad and v.device == x.device for v in result)
+    assert bars(result) == ref
+
+
+@cuda
+def test_octahedron_death_tie_and_single_column_growth(monkeypatch):
+    eye = torch.eye(3, device="cuda")
+    points = torch.cat((eye, -eye))
+    monkeypatch.setattr(replay, "_LAYER", 1)
+    monkeypatch.setattr(replay, "_SLOTS", 4)
+    for r in [2., math.nextafter(2., math.inf)]:
+        assert bars(rips_persistence(points, r, 2, backend="replay")) == full_complex(
+            "rips", points, r / 2, max_dim=2)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [1, 8])
+def test_reconstructed_parents_and_projection(monkeypatch, trials):
+    """Every stored exception, chord, H1 witness and projected column must match."""
+    x = cloud("sphere", 42, 3, 3)
+    limit = edges.squared(1.7)
+    monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
+    monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
+
+    def build():
+        tiles = edges.near_tiles(x, limit)[0]
+        return rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+
+    ref = build()
+    ends = ref.ends(slice(len(ref.length)))
+    z = rips_stream.search(ref, ends, len(ends) + 1)
+    assert isinstance(z.tree, rips_stream.HostForest) and len(z.cells)
+    table = z.tree.restore()
+    g = build()
+    monkeypatch.setattr(replay, "_BATCH", 31)
+    words, records = replay._scan(g)
+    faces, root, state = replay._decode(g, words)
+    assert torch.equal(root, z.root) and torch.equal(faces[:-1], z.edges.faces[:-1])
+    assert torch.equal(-state[:, 1], z.start[:, 1])
+    extra = records[records[:, 0] >= 0]
+    h2.number(g, ends, extra, torch.arange(len(extra), device=x.device), lambda a, *_: a)
+    keys, order = ((extra[:, 0].long() << 32) | extra[:, 1]).sort()
+    labels = extra[order, 2].contiguous()
+    mapping = torch.arange(1, len(extra) + 1, device=x.device, dtype=torch.int32)
+    links = replay._Links(g, root, state, keys, labels, mapping)
+    capacity = int(z.start[:, 1].max())
+    assert 0 < capacity < int(z.start[:, 1].sum())
+    if capacity > 1:
+        with pytest.raises(MemoryError, match="parent cache"):
+            replay._Cache(links, capacity - 1)
+    cache = replay._Cache(links, capacity)
+    # Decode by the stored unsigned offsets, not by replay insertion order.
+    edge = torch.arange(len(root), device=x.device).repeat_interleave(z.start[:, 1].long())
+    pos = torch.arange(len(edge), device=x.device)
+    offset = z.start[edge, 0].long() & 0xffffffff
+    at = offset + pos - (z.start[:, 1].long().cumsum(0) - z.start[:, 1])[edge]
+    low, high = table.low[at], table.high[at].int()
+    vertex = (low & 65535) | ((high & 1) << 16)
+    upper = high >> 1
+    parent = ((low >> 16) & 65535) | ((upper - ((upper & 64) << 1)) << 16)
+    assert torch.equal(cache.resolve((edge << 17) | vertex), parent)
+    cache.clear()
+    assert torch.equal(-state[:, 1], z.start[:, 1])
+    assert not state[:, 0].any()
+    cells = records[records[:, 0] < 0]
+    cells[:, 0].bitwise_not_()
+
+    def canonical(a):
+        return a[((a[:, 0].long() << 34) | (a[:, 1].long() << 17) | a[:, 2]).argsort()]
+
+    cells = canonical(cells)
+    assert torch.equal(cells, canonical(z.cells))
+    full = h2._flow(ref, ends, z._replace(tree=table), cells)
+    projected = replay._block(cache, cells, 8) - 1
+    assert torch.equal(projected, full)

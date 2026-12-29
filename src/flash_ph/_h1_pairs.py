@@ -360,31 +360,45 @@ def _remove_pairs(births: Tensor, boundary: Tensor, E: int, T: int, passes: int)
     return keys.sort().values, pairs, left, bool(overflow)
 
 
-def killing_triangles(births: Tensor, boundary: Tensor, E: int, T: int) -> Tensor:
+def killing_triangles(births: Tensor, boundary: Tensor, E: int, T: int, *, compact=False) -> Tensor:
     """Triangle that ends the class of each birth, or -1.
 
     ``births`` are ascending edge ranks below E. ``boundary`` has a key
     ``triangle << 32 | edge`` for each edge of each of the T triangles, which are in
     filtration order. Edges other than births are paired in H0 and ignored.
+    With compact=True, rows are already numbered from 0 to n-1 in birth order,
+    with all other rows dropped and boundary keys in sorted order.
     """
     n, count, device = len(births), len(boundary), births.device
     if not n or not count:
         return torch.full((n,), -1, device=device, dtype=torch.long)
     span = max(n, T)
-    # Small and dense problems, and those with few used numbers, go to the CPU at once.
-    if (births.is_cuda and (n > 8192 or count > 1 << 17) and count <= min(_INT32_MAX, 32 * span)
+    dense = count > 32 * span
+    # On large, already numbered projections, try eliminating short columns
+    # even in dense matrices if there is room for the GPU work arrays.
+    try_dense = False
+    if compact and dense and births.is_cuda and n >= 80_000:
+        from flash_ph.edges import free_bytes
+
+        try_dense = count <= free_bytes(device) // 96
+    if (births.is_cuda and (n > 8192 or count > 1 << 17) and count <= _INT32_MAX
+            and (not dense or try_dense)
             and span <= min(_INT32_MAX, 8 * count) and E <= 256 * count):
         passes = 3 if count < 64_000 else 5 if count < 600_000 else 11
         keys, pairs, left, overflow = _remove_pairs(
             births.contiguous(), boundary.contiguous(), E, T, passes)
         if not overflow:
-            rest = _reduce(keys.cpu().numpy(), n if left is None else len(left))
+            rest = _reduce(keys.cpu().numpy(), n if left is None else len(left), dense=dense)
             rest = torch.from_numpy(rest).to(device)
             if left is None:
                 return torch.maximum(rest, pairs)
             pairs = pairs.long()
             pairs[left] = rest
             return pairs
+    if compact:
+        # CPU reduction uses one-based rows. The column number cannot change.
+        keys = boundary.cpu().numpy() + 1
+        return torch.from_numpy(_reduce(keys, n, dense=dense)).to(device)
     edge = boundary & LOW
     at = torch.searchsorted(births, edge).clamp_max(n - 1)
     keys = (boundary - edge | at + 1)[births[at] == edge].sort().values.cpu().numpy()

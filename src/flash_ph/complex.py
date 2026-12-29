@@ -66,8 +66,9 @@ class RipsComplex:
             Must be 2 (Z/2Z). Kept for GUDHI API compatibility.
         backend : str
             How to compute diagrams on CUDA. ``'auto'`` (default) searches
-            edge links and is the fastest. ``'gpu'`` uses sparse GPU
+            edge links. ``'gpu'`` uses sparse GPU
             reduction, and ``'giotto'`` edge collapse and giotto-ph.
+            For CUDA H2 at a finite cutoff, 'replay' rebuilds parents on demand.
 
         Returns None (GUDHI convention).
         """
