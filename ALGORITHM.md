@@ -463,13 +463,16 @@ class. If no later link is disconnected and no H2 class is left, the later criti
 complete all three diagrams. The search of Section 3.6 looks for such links. It also lists
 connected ones when float32 is too coarse, so those that it finds are searched once more in float64,
 one by one. On closed surfaces, links of long pairs are wide rings without a centre, and very many
-pairs stay open. For up to 8,192 points, the search for H1 in a graph of all pairs decides then, with
-the rows of bits of Section 3.3. It orders later edges in another way if their lengths agree, so
+pairs stay open. For up to 8,192 points, when the full graph fits the edge budget and
+the prefix is dense enough, an H1 search on all pairs can decide this with the bit
+rows of Section 3.3. It orders later edges in another way if their lengths agree, so
 equal ones rule it out.
 
-**Checking later links without their forests.** For unbounded Rips on 8,193 through
-32,768 distinct points, an inconclusive search can instead be followed by a dense
-connectivity check. This is tried only after all current H2 classes have died and
+**Checking later links without their forests.** For unbounded Rips on up to
+32,768 distinct points, a connectivity check can follow an inconclusive search
+when the full graph exceeds the fixed pair limit or the memory-dependent edge
+budget. The check has its own space estimate.
+This is tried only after all current H2 classes have died and
 when the next graph would bring all pairs within the density budget. The check
 sorts the upper triangle stably by float64 squared distance. Its row-major order
 breaks ties by endpoint number, as in `Late.keys`. This matters because earlier
