@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
@@ -116,6 +116,57 @@ def test_parent_state_only_for_projection(monkeypatch, closed):
     actual = rips_persistence(points, radius, 2, backend="replay")
     assert bars(actual) == full_complex("rips", points, radius / 2, max_dim=2)
     assert events == (["paired", "parents"] if closed else ["paired"])
+
+
+@cuda
+def test_replay_widths_and_slots():
+    sizes = [0, 32767] + [x + d for x in graph._WIDTHS[:-1] for d in (-1, 0, 1)]
+    lengths = torch.tensor(sizes * 2, device="cuda", dtype=torch.int32)
+    n = len(lengths)
+    ids = torch.arange(n - 1, -1, -1, device="cuda", dtype=torch.int32)
+    choice = (2 * lengths + (ids & 1)).short()
+    endpoints = torch.stack((ids, ids + 1), dim=1)
+    ends = torch.arange(1, n + 1, device=ids.device, dtype=ids.dtype) * 3
+    state = ids.new_zeros((n, 2))
+    rows = ids.new_empty((n, 4))
+    kind = ids.new_empty(n, dtype=torch.uint8)
+    bins = ids.new_zeros(len(graph._WIDTHS) + 1)
+    replay.kernels.prepare[(1,)](ids, ends, choice, endpoints, state, rows, kind, bins,
+                                 77, n, WIDTHS=graph._WIDTHS, B=128)
+    assert torch.equal(state[ids, 0], 77 + ends - 3)
+    assert torch.equal(rows[:, 0], ids)
+    assert torch.equal(rows[:, 3], lengths[ids])
+    swap = (choice[ids].int() & 1) != 0
+    p, q = endpoints[ids].T
+    assert torch.equal(rows[:, 1], torch.where(swap, q, p))
+    assert torch.equal(rows[:, 2], torch.where(swap, p, q))
+    expected = torch.searchsorted(ids.new_tensor(graph._WIDTHS), lengths[ids])
+    assert torch.equal(kind.long(), expected)
+    assert torch.equal(bins.long(), expected.bincount(minlength=len(bins)))
+
+
+@cuda
+@pytest.mark.parametrize("wrong_count", [False, True])
+def test_failed_replay_never_publishes_a_range(wrong_count):
+    # The last edge in an octahedron has a disconnected link. With no number
+    # for its second root even an otherwise successful replay must fail.
+    eye = torch.eye(3, device="cuda")
+    x = torch.cat((eye, -eye))
+    limit = edges.squared(2.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, records = replay._scan(g)
+    root, state = replay._parent_state(words)
+    e, v, _ = records[records[:, 0] >= 0][0]
+    key = (e.long() << 17) | v
+    if wrong_count:
+        state[e, 1] -= 1
+    empty = root[:0]
+    cache = replay._Cache(replay._Links(g, root, state, empty.long(), empty, empty), 4)
+    with pytest.raises(RuntimeError, match="disagrees" if wrong_count else "Unnumbered root"):
+        cache.resolve(key.repeat(129))
+    assert cache.n_live == cache.used == 0
+    assert (state[:, 1] <= 0).all()
 
 
 @cuda
