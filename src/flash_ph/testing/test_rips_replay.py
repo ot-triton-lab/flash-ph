@@ -25,6 +25,18 @@ def test_layout_and_sentinels():
     assert ((word >> 17) & 32767).tolist() == [0, 32767]
 
 
+def test_parent_state_consumes_packed_words(monkeypatch):
+    monkeypatch.setattr(replay, "_BATCH", 2)
+    roots = torch.tensor([-1, 0, 1, 131070, 42], dtype=torch.int32)
+    counts = torch.tensor([0, 0, 16383, 16384, 32767], dtype=torch.int32)
+    words = (counts << 17) | (roots + 1)
+    root, state = replay._parent_state(words)
+    assert root.data_ptr() == words.data_ptr()
+    assert torch.equal(root, roots)
+    assert not state[:, 0].any()
+    assert torch.equal(state[:, 1], -counts)
+
+
 def test_replay_requires_cuda():
     with pytest.raises(ValueError, match="CUDA"):
         rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")
@@ -82,6 +94,31 @@ def test_octahedron_death_tie_and_single_column_growth(monkeypatch):
 
 
 @cuda
+@pytest.mark.parametrize("closed", [False, True])
+def test_parent_state_only_for_projection(monkeypatch, closed):
+    eye = torch.eye(3, device="cuda")
+    points = torch.cat((eye, -eye))
+    radius = math.nextafter(2., math.inf) if closed else 2.
+    events = []
+    pairing, decode = replay.h1.pair_edges, replay._parent_state
+
+    def pair(*args, **kwargs):
+        result = pairing(*args, **kwargs)
+        events.append("paired")
+        return result
+
+    def parents(words):
+        events.append("parents")
+        return decode(words)
+
+    monkeypatch.setattr(replay.h1, "pair_edges", pair)
+    monkeypatch.setattr(replay, "_parent_state", parents)
+    actual = rips_persistence(points, radius, 2, backend="replay")
+    assert bars(actual) == full_complex("rips", points, radius / 2, max_dim=2)
+    assert events == (["paired", "parents"] if closed else ["paired"])
+
+
+@cuda
 @pytest.mark.parametrize("trials", [1, 8])
 def test_reconstructed_parents_and_projection(monkeypatch, trials):
     """Every stored exception, chord, H1 witness and projected column must match."""
@@ -102,7 +139,10 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     g = build()
     monkeypatch.setattr(replay, "_BATCH", 31)
     words, records = replay._scan(g)
-    faces, root, state = replay._decode(g, words)
+    decisions = words.clone()
+    faces = replay._witnesses(g, words)
+    assert torch.equal(words, decisions)
+    root, state = replay._parent_state(words)
     assert torch.equal(root, z.root) and torch.equal(faces[:-1], z.edges.faces[:-1])
     assert torch.equal(-state[:, 1], z.start[:, 1])
     extra = records[records[:, 0] >= 0]

@@ -797,7 +797,15 @@ integers. For $E$ true edges, $R$ extra roots and $C$ chords the data
 passed from scan to decode occupy $4E + 12(R+C)$ bytes before allocator
 overhead. This is only one part of device memory.
 
-The root gives both witness edges for H1. The first scan and replay use
+The root gives both witness edges for H1. During pairing, the solver
+keeps the packed words and decodes roots a batch at a time. Once the
+witnesses have been released, only a solve with both H2 births and chords
+needs parent lookups. It extracts the counts into the cache state and
+reuses the packed words for roots. This avoids a separate root array and
+two state fields during H1, or $12E$ live bytes. A different stage may
+determine the peak of the whole solve.
+
+The first scan and replay use
 the same ordered neighbours, edge orientation, program width, insertion
 order and parent selection. The traversal of attachment components emits
 chords without changing these choices. Omitting that traversal during
