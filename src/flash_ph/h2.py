@@ -15,10 +15,12 @@ ALGORITHM.md has the proofs.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
 
-from flash_ph import h1, planner
+from flash_ph import h1, planner, rips_bits
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.edges import pair_squares
 from flash_ph.geometry import CellSearch as Search
@@ -136,8 +138,19 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     few = kind.lune and pairs <= min(planner.LARGE_PAIRS, _WHOLE * E, planner.edge_budget(late.points))
     most = 2 * pairs if few else _SEARCH * planner.blocks_for(4 * E, n)
     found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
-    if found is not None or not few:
-        return found is not None and not len(found[1])
+    if found is not None:
+        return not len(found[1])
+    if not few:
+        # The next graph targets four times as many edges. If that brings
+        # all pairs within reach, try certifying the suffix without building
+        # its link forests. If the extra workspace does not fit, grow as usual.
+        if (kind.lune and late.cutoff == math.inf
+                and planner.LARGE_PAIRS < pairs <= _WHOLE * 4 * E):
+            try:
+                return rips_bits.connected_suffix(late.points, E, limit)
+            except torch.cuda.OutOfMemoryError:
+                pass
+        return False
     # On closed surfaces, the links of long pairs are wide and have no centre. Then the search
     # for H1 in a graph of all pairs is faster, with rows of bits. Later edges must have the
     # order in which the critical ones were found, by float64 squares. It differs for equal ones.
