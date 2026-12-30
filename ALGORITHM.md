@@ -436,6 +436,17 @@ out, and further roots are the critical triangles. For a chord $xy$, the four fa
 flow down in this way, with one warp and a stack in memory per chord. Only parents other than
 the first root are stored.
 
+Each stack belongs to one column. An overflow invalidates every partial
+answer for that column. We double the stack and retry the batch if it
+still fits in 64 MiB of stack space and within the batch limit. For larger
+retries we retain completed columns and split the failed indices to fit
+the next batch. A retry uses the original column numbers in its output
+keys. After cancelling
+equal keys in pairs, all remaining entries of a column occupy one
+contiguous interval in one successful batch. Prefix sums of their lengths
+give the final offsets. Moving those intervals preserves the row order
+within each column and needs no sort of the combined output.
+
 **Two reductions.** The boundaries of the critical triangles are reduced as in H1. Those that end
 a class have independent boundaries, and every other critical triangle has a unique completion
 to a cycle by such triangles before it. So cycles are determined by their other coordinates, and the

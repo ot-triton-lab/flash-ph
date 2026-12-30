@@ -35,17 +35,18 @@ def _faces(ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, e, x, y, use, LOOK
 @triton.jit
 def flow(
     CHORDS, ENDS, ROOT, START, TREE, HIGH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    STACK, capacity, LOST, LOOKUP: tl.constexpr,
+    COLUMNS, STACK, capacity, LOST, LOOKUP: tl.constexpr,
 ):
     """Project the four faces of pqxy, one column per warp.
 
     Pop up to 32 triangles at once. Replace pqx by the three other faces of
     pqxy for parent y. First roots disappear. Other roots have a complemented
     triangle number as parent. Write the answers as negative keys from the
-    far end of the stack. LOST gets bit 0 if the two parts would overlap, and
-    bit 1 for a triangle without any parent, which must not happen.
+    far end of the stack. LOST[0] gets bit 0 if the two parts would overlap,
+    and bit 1 for a triangle without any parent. LOST[1:] marks failed columns.
     """
     column = tl.program_id(0).to(tl.int64)
+    original = column if COLUMNS is None else tl.load(COLUMNS + column)
     stack = STACK + column * capacity
     chord = CHORDS + 3 * column
     owner = tl.load(chord)
@@ -104,7 +105,30 @@ def flow(
             tl.store(stack + new, first, use)
             tl.store(stack + new + 1, second, use)
             tl.store(stack + new + 2, third, use & (y != root))
-            answer = (column << 32) | ~y
+            answer = (original << 32) | ~y
             tl.store(stack + end, ~answer, hit)
     if top > stop:
+        tl.store(LOST + 1 + column, 1)
         tl.atomic_or(LOST, 1)
+
+
+@triton.jit
+def column_bounds(KEYS, BEGIN, END, n, BLOCK: tl.constexpr):
+    """Find each nonempty column's local interval in this sorted piece."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    on = i < n
+    column = tl.load(KEYS + i, on, 0) >> 32
+    before = tl.load(KEYS + i - 1, on & (i > 0), -1) >> 32
+    after = tl.load(KEYS + i + 1, i + 1 < n, -1) >> 32
+    tl.store(BEGIN + column, i, on & (column != before))
+    tl.store(END + column, i + 1, on & (column != after))
+
+
+@triton.jit
+def place_columns(KEYS, SHIFT, OUT, n, BLOCK: tl.constexpr):
+    """Translate each local interval into its assigned space in the output."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    on = i < n
+    key = tl.load(KEYS + i, on, 0)
+    shift = tl.load(SHIFT + (key >> 32), on, 0)
+    tl.store(OUT + (i + shift), key, on)
