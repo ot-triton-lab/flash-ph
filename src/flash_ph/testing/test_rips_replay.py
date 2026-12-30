@@ -37,6 +37,68 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(state[:, 1], -counts)
 
 
+def _link_scan(size, link, trials):
+    """Give the link of edge 01 an arbitrary simple graph in a fixed lane order."""
+    order = [(p, i) for i in range(2, size + 2) for p in (0, 1)]
+    order += [(i + 2, j + 2) for i, j in link]
+    e = len(order)
+    weight = torch.full((size + 2, size + 2), math.inf)
+    for k, (i, j) in enumerate(order + [(0, 1)]):
+        weight[i, j] = weight[j, i] = k + 1
+    weight = weight.cuda()
+    x = torch.arange(size + 2, device="cuda", dtype=torch.float32)[:, None]
+    tiles = edges.near_tiles(x, float((size + 2) ** 2))[0]
+    g = rips_stream.build(tiles, x, lambda i, j: weight[i, j])
+    rows = g.order.new_tensor([[e, 0, 1, size]])
+    group = g.order.new_zeros(1, dtype=torch.int64)
+    args = dict(WIDTH=64, LOOKUP=True, TRIALS=trials, num_warps=1)
+
+    def run(certify, store):
+        roots = g.order.new_empty(e + 1)
+        faces = g.order.new_empty((e + 1, 2)) if store else None
+        spans = g.order.new_zeros((e + 1, 2)) if store else None
+        out = g.order.new_empty((size * size + 1, 3))
+        count = g.order.new_zeros(1, dtype=torch.int64)
+        replay.rips_h2.link_forest[(1,)](
+            group, rows, g.near, g.near_rank, g.length, *g.lookup(), faces, roots,
+            spans, out, count, len(out), CERTIFY=certify, **args)
+        assert int(count) <= len(out)
+        witness = (faces[e].tolist(), spans[e].tolist()) if store else None
+        return int(roots[e]), witness, out[:int(count)].tolist()
+
+    # One program gives deterministic order even for atomic appends.
+    stored = run(False, True)
+    packed = run(False, False)
+    assert run(True, True) == stored
+    assert run(True, False) == packed
+    return e, stored, packed
+
+
+@cuda
+@pytest.mark.parametrize("extra", [False, True])
+def test_covered_neighbours_do_not_hide_another_component(extra):
+    # Centre 0 wins. Centre 1 covers every tested centre, including
+    # vertex 2 outside the winning star. Vertex 8 was never tested.
+    link = [(0, j) for j in range(1, 9) if j != 2] + [(1, j) for j in range(2, 8)]
+    if extra:
+        link.append((2, 8))
+    e, stored, packed = _link_scan(9, link, 8)
+    chords = [[~e, 4, 10]] if extra else []
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 4, 3]] + chords)
+    assert packed == ((1 << 17) | 3, None, chords)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [2, 4, 8])
+def test_certified_scan_matches_full_search(trials):
+    import random
+
+    rng = random.Random(3)
+    for n, density in [(9, 0.), (13, 1.), (17, .3), (33, .1), (37, .7), (40, .5)]:
+        link = [(i, j) for i in range(n) for j in range(i) if rng.random() < density]
+        _link_scan(n, link, trials)
+
+
 def test_replay_requires_cuda():
     with pytest.raises(ValueError, match="CUDA"):
         rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")

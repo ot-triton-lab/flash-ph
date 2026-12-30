@@ -53,9 +53,14 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
 
         def launch(*out):
             for order, options in launches:
+                # The centre mask lives through the search. Avoid increasing
+                # register pressure on rows with more than four lanes per thread.
+                certify = (1 < rips_stream._ROOT_TRIALS <= 8 and
+                           options["WIDTH"] <= 128 * options["num_warps"])
                 rips_h2.link_forest[(len(order),)](
                     order, rows, g.near, g.near_rank, g.length, *g.lookup(),
-                    None, words, None, *out, TRIALS=rips_stream._ROOT_TRIALS, **options)
+                    None, words, None, *out, TRIALS=rips_stream._ROOT_TRIALS,
+                    CERTIFY=certify, **options)
 
         try:
             capacity = min(_RECORDS, max(1 << 14, len(rows) // 32))
