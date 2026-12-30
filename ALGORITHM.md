@@ -831,7 +831,8 @@ absent. For $E$ true edges let $u = \lceil E / 255 \rceil$. Rank $i$ has
 code $1+\lfloor i/u\rfloor$, at most 255. Comparing distinct nonzero
 codes gives the same strict order as comparing the ranks. Equal codes
 require the ordinary lookup. Root scoring still reads exact edge lengths.
-The filter affects no decision about membership, a parent or a chord.
+Membership still uses exact ranks. The filter speeds up tests for
+parents and chords while preserving their results.
 
 The index requires $32n\lceil n/32\rceil$ bytes. The scan considers it
 only when that size is at most twice the compact graph arrays and at

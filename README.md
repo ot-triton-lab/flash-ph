@@ -78,6 +78,14 @@ use more memory when a stored forest is small. It runs on the input GPU
 with CPU reduction of residual rows. It does not schedule other GPUs
 or write checkpoints. See [the algorithm](ALGORITHM.md#reconstructing-link-parents).
 
+For scans that span several batches, Replay can build a temporary rank
+index to speed up adjacency tests. It costs about one byte per ordered
+pair of points (10 GB for 100,000 points). It is used only when its size
+fits within twice the compact graph storage and a quarter of the GPU
+memory the driver reports as free. If a PyTorch allocation fails during
+this scan, Replay repeats it without the index. The driver can still
+report a launch error. The allocator may retain freed memory for reuse.
+
 Use a finite cutoff and `max_dim=2`. Replay supports fewer than 131,072
 distinct points, fewer than 2^29 candidate pairs and graph degree below
 32,768, including candidates later excluded at the cutoff. Very sparse
