@@ -454,7 +454,28 @@ connected ones when float32 is too coarse, so those that it finds are searched o
 one by one. On closed surfaces, links of long pairs are wide rings without a centre, and very many
 pairs stay open. For up to 8,192 points, the search for H1 in a graph of all pairs decides then, with
 the rows of bits of Section 3.3. It orders later edges in another way if their lengths agree, so
-equal ones rule it out. If a link is disconnected, or if no search is fast enough,
+equal ones rule it out.
+
+**Checking later links without their forests.** For unbounded Rips on 8,193 through
+32,768 distinct points, an inconclusive search can instead be followed by a dense
+connectivity check. This is tried only after all current H2 classes have died and
+when the next graph would bring all pairs within the density budget. The check
+sorts the upper triangle stably by float64 squared distance. Its row-major order
+breaks ties by endpoint number, as in `Late.keys`. This matters because earlier
+steps have already accounted for critical edges beyond the graph.
+
+The first bitmap contains exactly the edges below the current squared limit.
+Successive bitmaps bracket the earlier neighbours of every later edge.
+The test of Section 3.3 must prove that each such link is nonempty and connected,
+using exact rank comparisons for links left open by the bitmaps. A nonempty link
+prevents a new H0 merge or H1 birth. A connected link leaves no critical triangle
+to end H1 or start H2. Induction over the later edges therefore proves that the
+diagrams are complete. This check still takes quadratic space for pair ordering
+and ranks, but stores no parents or chords of the later links. It budgets 72
+bytes per pair against available memory, with ordinary graph growth as a fallback
+if allocation fails.
+
+If a link is disconnected, or if no search proves completion,
 the graph is extended to about four times as many edges. If all H2 classes left started below half
 of the current limit, it is extended at least up to the last H2 death in a sample. So clouds
 without a cutoff are fast if no void lives long. A distant cluster may
