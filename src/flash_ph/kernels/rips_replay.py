@@ -66,6 +66,15 @@ def _local(col, key):
 
 
 @triton.jit
+def _invalid_faces(u, v, w, e, y):
+    # An unsigned comparison also rejects corrupt negative ranks. Valid
+    # ranks are nonnegative and e fits in 29 bits.
+    bound = e.to(tl.uint32)
+    return (((u >> 32).to(tl.uint32) >= bound) | ((v >> 32).to(tl.uint32) >= bound)
+            | ((w >> 32) != e) | ((w & 131071) != y))
+
+
+@triton.jit
 def seed(CELLS, ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, OUT, BAD, n, B: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     on = i < n
@@ -73,7 +82,7 @@ def seed(CELLS, ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, OUT, BAD, n, 
     a = tl.load(CELLS + 3 * i + 1, on, 0)
     b = tl.load(CELLS + 3 * i + 2, on, 0)
     u, v, w = _faces(ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, e, a, b, on, True)
-    invalid = on & (((u >> 32) >= e) | ((v >> 32) >= e) | ((w >> 32) != e) | ((w & 131071) != b))
+    invalid = on & _invalid_faces(u, v, w, e, b)
     if tl.max(invalid.to(tl.int32), 0) > 0:
         tl.atomic_or(BAD, 2)
     tl.store(OUT + 4 * i, _local(i, (e.to(tl.int64) << 32) | a), on)
@@ -132,7 +141,7 @@ def expand(
     y = tl.load(Y + i, on, 0)
     use = on & (x != root) & (y >= 0)
     u, v, w = _faces(ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, e, x, y, use, True)
-    invalid = use & (((u >> 32) >= e) | ((v >> 32) >= e) | ((w >> 32) != e) | ((w & 131071) != y))
+    invalid = use & _invalid_faces(u, v, w, e, y)
     if tl.max(invalid.to(tl.int32), 0) > 0:
         tl.atomic_or(STATUS + 2, 4)
     # Each input produces at most three faces or a single hit. The two

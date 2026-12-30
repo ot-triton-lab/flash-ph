@@ -209,7 +209,7 @@ class _Split(Exception):
 
 
 def cancel_pairs(entries: Tensor) -> Tensor:
-    """Sorted Replay keys with odd multiplicity in this layer or hit list."""
+    """Sort and keep odd runs from at most 3 * 2**28 nonnegative Replay keys."""
     if len(entries) < 2:
         return entries
     keys = entries.sort().values

@@ -1,5 +1,6 @@
 """The opt-in parent replay path, including checks before global reduction."""
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -62,6 +63,78 @@ def test_cancel_runs_across_programs():
     assert torch.equal(replay.cancel_pairs(entries).cpu(), keys[lengths % 2 == 1])
     assert torch.equal(replay.cancel_pairs(entries[:1]), entries[:1])
     assert not len(replay.cancel_pairs(entries[:0]))
+
+
+@pytest.fixture
+def layer_graph():
+    x = torch.arange(5, dtype=torch.float32, device="cuda")[:, None]
+    limit = edges.squared(5.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    rank = {tuple(pair): i for i, pair in enumerate(g.endpoints.tolist())}
+    return g, rank, g.order.new_full((len(g.length),), 3)
+
+
+@cuda
+@pytest.mark.parametrize("pattern", [(2,), (-2,), (2, 3, -1, -2)])
+def test_expand_regions(layer_graph, pattern):
+    """All faces, all hits, then mixed reservations across three programs."""
+    g, rank, root = layer_graph
+    n, e = 259, rank[0, 4]
+    cols = torch.arange(n, device=root.device) + (1 << 17) - n
+    keys = (cols << 46) | (e << 17) | 1
+    parent = root.new_tensor([pattern[i % len(pattern)] for i in range(n)])
+    mapping = root.new_tensor([0, 17])
+    out = keys.new_full((3 * n,), -7)
+    status = root.new_zeros(3)
+    replay.kernels.expand[(3,)](keys, parent, root, g.endpoints, *g.lookup(), mapping,
+                                out, status, n, len(mapping), B=128)
+    active, hits, bad = status.tolist()
+    faces, terminal = [], []
+    for col, y in zip(cols.tolist(), parent.tolist()):
+        if y > 0:
+            # In the line 0..4 the outer edge 04 owns the current face.
+            faces.extend([(col << 46) | (rank[0, y] << 17) | 1,
+                          (col << 46) | (rank[1, 4] << 17) | y])
+            if y != 3:
+                faces.append((col << 46) | (e << 17) | y)
+        elif y == -2:
+            terminal.append((col << 32) | 17)
+    assert (active, hits, bad) == (len(faces), len(terminal), 0)
+    assert sorted(out[:active].tolist()) == sorted(faces)
+    assert sorted(out[3 * n - hits:].tolist()) == sorted(terminal)
+    assert (out[active:3 * n - hits] == -7).all()
+
+
+@cuda
+def test_expand_rejects_truncated_mapping(layer_graph):
+    g, rank, root = layer_graph
+    cells = root.new_tensor([[rank[0, 4], 1, 2]])
+    links = SimpleNamespace(graph=g, root=root, mapping=root.new_tensor([1]))
+    cache = SimpleNamespace(links=links, bad=root.new_zeros(1),
+                            resolve=lambda keys: root.new_full((len(keys),), -2))
+    with pytest.raises(RuntimeError, match="face descent"):
+        replay._project(cache, cells, 16)
+
+
+@cuda
+@pytest.mark.parametrize("corner", [0, 4])
+def test_negative_face_sets_seed_and_expand_flags(layer_graph, corner):
+    g, rank, root = layer_graph
+    e = rank[0, 4]
+    cells = root.new_tensor([[e, 1, 2]])
+    # Corrupt just one face. A real missing edge has rank INT32_MAX.
+    for pair in ((corner, 1), (corner, 2), (1, 2)):
+        g.rank.masked_fill_(g.rank == rank[tuple(sorted(pair))], -1)
+    out = root.new_empty(4, dtype=torch.int64)
+    bad = root.new_zeros(1)
+    replay.kernels.seed[(1,)](cells, g.endpoints, *g.lookup(), out, bad, 1, B=128)
+    assert int(bad) == 2
+    keys = out.new_tensor([(e << 17) | 1])
+    status = root.new_zeros(3)
+    replay.kernels.expand[(1,)](keys, root.new_tensor([2]), root, g.endpoints, *g.lookup(),
+                                root.new_tensor([1]), out, status, 1, 1, B=128)
+    assert int(status[2]) == 4
 
 
 @cuda
@@ -196,7 +269,7 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     # triangles in different local columns must survive independently.
     cache.clear()
     cache = replay._Cache(links, int(z.start[:, 1].sum()))
-    copies = 128 // len(cells) + 1
+    copies = max(2, 128 // len(cells) + 1)
     offsets = (torch.arange(copies, device=x.device) * len(cells)) << 32
     expected = (offsets[:, None] + full).flatten()
     projected = replay._project(cache, cells.repeat(copies, 1), replay._LAYER) - 1
