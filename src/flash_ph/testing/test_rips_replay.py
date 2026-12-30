@@ -4,9 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
+from flash_ph.kernels.rips_replay import _invalid_faces
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
 
@@ -65,6 +68,13 @@ def test_cancel_runs_across_programs():
     assert not len(replay.cancel_pairs(entries[:0]))
 
 
+@cuda
+@pytest.mark.parametrize("length", [2**16, 2**16 + 1])
+def test_cancel_one_run_filling_layer(length):
+    entries = torch.full((length,), 17, dtype=torch.int64, device="cuda")
+    assert torch.equal(replay.cancel_pairs(entries), entries[:length % 2])
+
+
 @pytest.fixture
 def layer_graph():
     x = torch.arange(5, dtype=torch.float32, device="cuda")[:, None]
@@ -107,6 +117,20 @@ def test_expand_regions(layer_graph, pattern):
 
 
 @cuda
+def test_expand_rejects_missing_parent(layer_graph):
+    g, rank, root = layer_graph
+    keys = root.new_tensor([(rank[0, 4] << 17) | 1], dtype=torch.int64)
+    # An unresolved cache miss complements to INT32_MAX in the row lookup.
+    parent = root.new_tensor([-(1 << 31)])
+    out = keys.new_full((3,), -7)
+    status = root.new_zeros(3)
+    replay.kernels.expand[(1,)](keys, parent, root, g.endpoints, *g.lookup(),
+                                root.new_tensor([17]), out, status, 1, 1, B=128)
+    assert status.tolist() == [0, 0, 8]
+    assert out.tolist() == [-7, -7, -7]
+
+
+@cuda
 def test_expand_rejects_truncated_mapping(layer_graph):
     g, rank, root = layer_graph
     cells = root.new_tensor([[rank[0, 4], 1, 2]])
@@ -123,7 +147,8 @@ def test_negative_face_sets_seed_and_expand_flags(layer_graph, corner):
     g, rank, root = layer_graph
     e = rank[0, 4]
     cells = root.new_tensor([[e, 1, 2]])
-    # Corrupt just one face. A real missing edge has rank INT32_MAX.
+    # The negative-rank check sees only the face's leading rank, the maximum
+    # of its three edge ranks. Corrupt all three to make that maximum negative.
     for pair in ((corner, 1), (corner, 2), (1, 2)):
         g.rank.masked_fill_(g.rank == rank[tuple(sorted(pair))], -1)
     out = root.new_empty(4, dtype=torch.int64)
@@ -135,6 +160,24 @@ def test_negative_face_sets_seed_and_expand_flags(layer_graph, corner):
     replay.kernels.expand[(1,)](keys, root.new_tensor([2]), root, g.endpoints, *g.lookup(),
                                 root.new_tensor([1]), out, status, 1, 1, B=128)
     assert int(status[2]) == 4
+
+
+@triton.jit
+def _check_third_face(W, BAD):
+    i = tl.arange(0, 4)
+    lower = tl.zeros([4], tl.int64)
+    edge = tl.full([4], 5, tl.int32)
+    tl.store(BAD + i, _invalid_faces(lower, lower, tl.load(W + i), edge, 2))
+
+
+@cuda
+def test_third_face_requires_owner_and_opposite_vertex():
+    # The faces share edges. Supply w independently so u and v stay valid.
+    w = torch.tensor([(5 << 32) | 2, (4 << 32) | 2, (6 << 32) | 2, (5 << 32) | 3],
+                     dtype=torch.int64, device="cuda")
+    bad = torch.empty_like(w, dtype=torch.bool)
+    _check_third_face[(1,)](w, bad)
+    assert bad.tolist() == [False, True, True, True]
 
 
 @cuda
