@@ -116,7 +116,13 @@ class _Links(NamedTuple):
 
 
 class _Cache:
-    """A positive count means a complete, numbered parent range is resident."""
+    """A circular log of packed (vertex, parent) rows.
+
+    The count stays negative. A nonzero offset is one plus the logical start
+    of the most recent write. A range is live exactly when its first row is
+    within the last capacity committed rows. Writes may cross the physical
+    end, so there are no gaps and no need for an owner or an eviction list.
+    """
 
     def __init__(self, links: _Links, capacity: int):
         if not 0 < capacity < 1 << 29:
@@ -124,25 +130,34 @@ class _Cache:
         counts = links.state[:, 1]
         if len(counts) and int(counts.min()) < -capacity:
             raise MemoryError("One Rips link exceeds the parent cache")
+        if len(counts) < capacity:
+            capacity = min(capacity, max(1, -int(counts.sum())))
         self.links = links
         self.capacity = capacity
-        self.tree = links.root.new_empty((capacity, 3))
-        self.live = links.root.new_empty(capacity)
+        high = torch.uint8 if len(links.keys) <= rips_stream._NARROW_ROOTS else torch.int32
+        self.tree = rips_stream.PackedTree(links.root.new_empty(capacity),
+                                           links.root.new_empty(capacity, dtype=high))
         self.bad = links.root.new_zeros(1)
-        self.n_live = self.used = 0
+        self.head = 0
 
     def clear(self):
-        state = self.links.state
-        for ids in self.live[:self.n_live].split(_BATCH):
-            state[ids, 1] = -state[ids, 1]
-            state[ids, 0] = 0
-        self.n_live = self.used = 0
+        self.links.state[:, 0].zero_()
+        self.head = 0
+
+    def _rebase(self):
+        # Drop whole turns before the first live row. Clamp expired stamps
+        # to the unwritten sentinel. The new head is in [capacity, 2*capacity).
+        shift = (self.head // self.capacity - 1) * self.capacity
+        self.links.state[:, 0].sub_(shift).clamp_min_(0)
+        self.head -= shift
 
     def _query(self, keys: Tensor) -> Tensor:
         t = self.links
         y = t.root.new_empty(len(keys))
+        base = self.head - self.head % self.capacity
         kernels.parents[(triton.cdiv(len(keys), 128),)](
-            keys, t.root, t.state, self.tree, *t.graph.lookup(), y, self.bad, len(keys), B=128)
+            keys, t.root, t.state, *self.tree, *t.graph.lookup(), y, self.bad, len(keys),
+            self.capacity, self.head, base, B=128)
         if int(self.bad):
             raise RuntimeError("Inconsistent Rips H2 parent range")
         return y
@@ -150,33 +165,30 @@ class _Cache:
     def _fill(self, ids: Tensor, counts: Tensor, total: int):
         t = self.links
         g = t.graph
-        if self.used + total > self.capacity:
-            self.clear()
-        start = self.used
-        t.state[ids, 0] = (start + counts.cumsum(0) - counts).int()
+        if self.head + total >= 1 << 31:
+            self._rebase()
+        base = self.head - self.head % self.capacity
+        t.state[ids, 0] = (self.head + 1 + counts.cumsum(0) - counts).int()
         code = g.choice[ids].int() & 65535
         p, q = g.endpoints[ids].T
         swap = (code & 1) != 0
         rows = torch.stack((ids, torch.where(swap, q, p), torch.where(swap, p, q), code >> 1), 1)
-        for order, options in g.by_width(rows):
-            kernels.replay[(len(order),)](
-                order, rows, g.near, *g.lookup(), t.root, t.state,
-                self.tree, self.bad, self.capacity, **options)
-        if int(self.bad):
-            raise RuntimeError("Rips H2 replay disagrees with the scanned link")
-        added = self.tree[start:start + total]
-        roots = (added[:, 1] == added[:, 2]).nonzero()[:, 0]
-        if len(roots):
-            value = (added[roots, 0].long() << 32) | added[roots, 1]
-            index = torch.searchsorted(t.keys, value)
-            if int(index.max()) >= len(t.keys) or not torch.equal(t.keys[index], value):
+        try:
+            for order, options in g.by_width(rows):
+                kernels.replay[(len(order),)](
+                    order, rows, g.near, *g.lookup(), t.root, t.state, *self.tree, self.bad,
+                    self.capacity, self.head, base, total, t.keys, t.labels, len(t.keys),
+                    len(t.keys).bit_length(), **options)
+            status = int(self.bad)
+            if status & 1:
+                raise RuntimeError("Rips H2 replay disagrees with the scanned link")
+            if status:
                 raise RuntimeError("Unnumbered root in Rips H2 replay")
-            added[roots, 2] = t.labels[index]
-        # Publish only after every kernel and the root relabelling on this stream.
-        t.state[ids, 1] = counts.int()
-        self.live[self.n_live:self.n_live + len(ids)] = ids
-        self.n_live += len(ids)
-        self.used += total
+        except Exception:
+            # A failed write may already have displaced resident ranges.
+            self.clear()
+            raise
+        self.head += total
 
     def resolve(self, keys: Tensor) -> Tensor:
         # Keep answers by value: a later sub-batch may evict their entire table.

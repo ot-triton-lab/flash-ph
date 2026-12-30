@@ -8,12 +8,14 @@ import triton.language as tl
 from flash_ph.kernels.critical import _rank
 from flash_ph.kernels.h2 import _faces
 from flash_ph.kernels.rips_h2 import _insert
+from flash_ph.kernels.tiles import lower_bound
 
 
 @triton.jit
 def replay(
     ORDER, ROWS, NEAR, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-    ROOT, START, OUT, BAD, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
+    ROOT, START, LOW, HIGH, BAD, capacity, head, base, total, KEYS, LABELS, roots, root_steps,
+    WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
 ):
     """Reconstruct only the parent rows of one link, never its chords."""
     lane = tl.arange(0, WIDTH)
@@ -32,17 +34,16 @@ def replay(
     seen = member & ((lane == pick) | edge)
     todo = member & ~seen
     count = tl.sum(todo.to(tl.int32), 0)
-    # Do not flip the sign of START while another warp can still be reading
-    # the expected count. Publish completed rows only after all launches.
     expected = -tl.load(START + 2 * e + 1)
     if (expected != count) | (pick == WIDTH):
         tl.atomic_or(BAD, 1)
         return
     if count > 0:
-        slot = tl.load(START + 2 * e).to(tl.int64)
-        if (slot < 0) | (slot + count > capacity):
+        first = tl.load(START + 2 * e) - 1
+        if (first < head) | (first > head + total - count):
             tl.atomic_or(BAD, 1)
             return
+        slot = first - base
         tried = tl.zeros([WIDTH], tl.int1)
         left = count
         while left > 0:
@@ -50,10 +51,21 @@ def replay(
                 lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR,
                 NBR, RANK, blocks, steps, e, WIDTH, LOOKUP)
             if add:
-                tl.store(OUT + 3 * slot, e)
-                tl.store(OUT + 3 * slot + 1, x)
-                tl.store(OUT + 3 * slot + 2, parent)
-            slot += add.to(tl.int64)
+                # Only a new root needs its edge ID. Number it here, while
+                # the owner is still known, before packing the parent row.
+                if parent == x:
+                    key = (e.to(tl.int64) << 32) | x
+                    zero = tl.full((), 0, tl.int32)
+                    index = lower_bound(KEYS, zero, zero + roots, key, root_steps)
+                    valid = index < roots
+                    found = valid & (tl.load(KEYS + index, valid, -1) == key)
+                    if ~found:
+                        tl.atomic_or(BAD, 2)
+                    parent = tl.load(LABELS + index, found, 0)
+                at = tl.where(slot < capacity, slot, slot - capacity)
+                tl.store(LOW + at, (x & 65535) | (parent << 16))
+                tl.store(HIGH + at, (x >> 16) | ((parent >> 16) << 1))
+            slot += add.to(tl.int32)
             left -= add.to(tl.int32)
             seen = seen | ((lane == i) & add)
             todo = todo & ~seen
@@ -84,7 +96,8 @@ def seed(CELLS, ENDS, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, OUT, BAD, n, 
 
 @triton.jit
 def parents(
-    KEYS, ROOT, START, TREE, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, OUT, BAD, n, B: tl.constexpr
+    KEYS, ROOT, START, LOW, HIGH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+    OUT, BAD, n, capacity, head, base, B: tl.constexpr
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     on = i < n
@@ -92,22 +105,32 @@ def parents(
     e = ((key >> 17) & 536870911).to(tl.int32)
     x = (key & 131071).to(tl.int32)
     root = tl.load(ROOT + e, on, 0)
-    count = tl.load(START + 2 * e + 1, on, 0)
+    count = -tl.load(START + 2 * e + 1, on, 0)
     test = on & (count != 0) & (x != root) & (root >= 0)
     rank = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, root, x, test, True)
     indirect = test & (rank >= e)
-    ask = indirect & (count < 0)
-    y = tl.where(ask, -2147483648, root)
-    need = indirect & (count > 0)
-    slot = tl.load(START + 2 * e, need, 0)
+    first = tl.load(START + 2 * e, indirect, 0) - 1
+    live = indirect & (first >= tl.maximum(0, head - capacity)) & (first <= head - count)
+    y = tl.where(indirect & ~live, -2147483648, root)
+    # Relative to the current turn a live range starts in [-capacity, capacity).
+    slot = first - base
+    slot = tl.where(slot < 0, slot + capacity, slot)
+    need = live
     j = 0
     while tl.max(need.to(tl.int32), 0) > 0:
-        match = need & (tl.load(TREE + 3 * (slot + j) + 1, need, -1) == x)
-        y = tl.where(match, tl.load(TREE + 3 * (slot + j) + 2, match, 0), y)
+        at = tl.where(slot + j < capacity, slot + j, slot + j - capacity)
+        word = tl.load(LOW + at, need, 0)
+        bits = tl.load(HIGH + at, need, 0).to(tl.int32)
+        vertex = (word & 65535) | ((bits & 1) << 16)
+        upper = bits >> 1
+        if HIGH.dtype.element_ty == tl.uint8:
+            upper -= (upper & 64) << 1
+        parent = ((word >> 16) & 65535) | (upper << 16)
+        match = need & (vertex == x)
+        y = tl.where(match, parent, y)
         j += 1
         need = need & ~match & (j < count)
-    # A cached exception must pick a different parent from the first root.
-    bad = on & ((root < 0) | (indirect & (count > 0) & ((y == root) | (y == x))))
+    bad = on & ((root < 0) | (live & ((y == root) | (y == x))))
     if tl.max(bad.to(tl.int32), 0) > 0:
         tl.atomic_or(BAD, 1)
     tl.store(OUT + i, y, on)

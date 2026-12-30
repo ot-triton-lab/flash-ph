@@ -37,6 +37,71 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(state[:, 1], -counts)
 
 
+@cuda
+@pytest.mark.parametrize("wide", [False, True])
+def test_wrapped_range_and_stamp_rebase(monkeypatch, wide):
+    # Each component has one long edge and k mutually nonadjacent
+    # common neighbours. Its range consists of k-1 numbered roots.
+    def component(k):
+        eye = torch.eye(5, device="cuda")
+        return torch.cat((0.625 * eye[:1], -0.625 * eye[:1], eye[1:k + 1]))
+
+    x = torch.cat([component(k) + i * 4 for i, k in enumerate((2, 4, 2))])
+    limit = edges.squared(1.3)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, extra = replay._scan(g)
+    root, state = replay._parent_state(words)
+    assert len(extra) == 5 and (extra[:, 0] >= 0).all()
+    keys = ((extra[:, 0].long() << 32) | extra[:, 1]).sort().values
+    edges_by_key = keys >> 32
+    labels = ~torch.arange(5, dtype=torch.int32, device=x.device)
+    if wide:
+        monkeypatch.setattr(rips_stream, "_NARROW_ROOTS", 4)
+        labels -= 1 << 22
+    else:
+        labels -= (1 << 22) - 5
+    links = replay._Links(g, root, state, keys, labels, root[:0])
+    cache = replay._Cache(links, 4)
+    assert cache.tree.high.element_size() == (4 if wide else 1)
+    queries = (edges_by_key << 17) | (keys & replay._VERTEX_MASK)
+    singles = (state[edges_by_key, 1] == -1).nonzero()[:, 0]
+    triple = (state[edges_by_key, 1] == -3).nonzero()[:, 0]
+    assert len(singles) == 2 and len(triple) == 3
+
+    def check(i):
+        assert torch.equal(cache.resolve(queries[i]), labels[i])
+
+    check(singles)
+    check(triple)
+    assert cache.head == 5
+    check(singles[1:])
+    check(triple)
+    assert cache.head == 5
+    # Move the logical clock close to the int32 limit without changing
+    # physical positions or relative ages. The next fills must rebase.
+    shift = ((2**31 - 1 - cache.head) // 4) * 4
+    state[state[:, 0] > 0, 0] += shift
+    cache.head += shift
+    check(singles[:1])
+    check(singles[1:])
+    assert cache.head == 2**31 - 1
+    check(triple)
+    assert cache.head == 10
+    check(triple)
+    check(singles[1:])
+    assert cache.head == 10
+    cache.clear()
+    assert not state[:, 0].any() and cache.head == 0
+    check(singles)
+    # A failed write has already reached the old ranges. No offset
+    # may publish that partial replacement.
+    keys.fill_(-1)
+    with pytest.raises(RuntimeError, match="Unnumbered root"):
+        cache.resolve(queries[triple])
+    assert not state[:, 0].any() and cache.head == 0
+
+
 def test_replay_requires_cuda():
     with pytest.raises(ValueError, match="CUDA"):
         rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")
@@ -166,7 +231,15 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     vertex = (low & 65535) | ((high & 1) << 16)
     upper = high >> 1
     parent = ((low >> 16) & 65535) | ((upper - ((upper & 64) << 1)) << 16)
-    assert torch.equal(cache.resolve((edge << 17) | vertex), parent)
+    queries = (edge << 17) | vertex
+    assert torch.equal(cache.resolve(queries), parent)
+    # Revisit every exception without clearing. Even with a full cache at
+    # entry, the shuffled pass must wrap more than once.
+    assert len(queries) > 3 * capacity
+    rng = torch.Generator(device=x.device).manual_seed(42)
+    shuffled = torch.randperm(len(queries), generator=rng, device=x.device)
+    for batch in shuffled.split(7):
+        assert torch.equal(cache.resolve(queries[batch]), parent[batch])
     cache.clear()
     assert torch.equal(-state[:, 1], z.start[:, 1])
     assert not state[:, 0].any()
