@@ -1,4 +1,5 @@
 """The opt-in parent replay path, including checks before global reduction."""
+from copy import copy
 import math
 
 import pytest
@@ -35,6 +36,74 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(root, roots)
     assert not state[:, 0].any()
     assert torch.equal(state[:, 1], -counts)
+
+
+@cuda
+@pytest.mark.parametrize("kind,n,radius", [("grid", 83, 3.0), ("sphere", 91, 1.6)])
+def test_scan_rank_filter(monkeypatch, kind, n, radius):
+    """Compare exact decisions and chord representatives, including partial tiles."""
+    x = cloud(kind, n, 3, 42)
+    limit = edges.squared(radius)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    assert len(g.length) > 255 and n % 32
+    assert not replay._index_fits(g)
+    monkeypatch.setattr(replay, "_BATCH", 257)
+    need = n * ((n + 31) // 32) * 32
+    monkeypatch.setattr(edges, "free_bytes", lambda _: 4 * need - 1)
+    assert not replay._index_fits(g)
+    control, reference = replay._scan(copy(g))
+    monkeypatch.setattr(edges, "free_bytes", lambda _: 4 * need)
+    assert replay._index_fits(g)
+    observed = []
+    run = replay.rips_h2.link_forest.run
+
+    def capture(*args, **kwargs):
+        tags = kwargs.get("CODES")
+        if tags is not None and not observed:
+            observed.append(tags)
+        return run(*args, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(replay.rips_h2.link_forest, "run", capture)
+        words, records = replay._scan(copy(g))
+    tags, = observed
+    assert tags.nbytes == need
+    target = torch.zeros_like(tags)
+    i, j = g.endpoints[:len(words)].T
+    unit = (len(words) + 254) // 255
+    bins = (1 + torch.arange(len(words), device=x.device) // unit).byte()
+    target[i, j] = bins
+    target[j, i] = bins
+    assert torch.equal(tags, target)
+    assert torch.equal(words, control)
+    assert sorted(records.tolist()) == sorted(reference.tolist())
+
+
+@cuda
+def test_retry_scan_without_rank_filter(monkeypatch):
+    x = cloud("sphere", 44, 3, 3)
+    limit = edges.squared(1.7)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(replay, "_BATCH", 43)
+    seen = []
+    emit = replay.emit
+
+    def interrupted(*args, **kwargs):
+        seen.append(True)
+        if len(seen) == 2:
+            raise torch.cuda.OutOfMemoryError("second batch")
+        return emit(*args, **kwargs)
+
+    assert replay._index_fits(g)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(replay, "emit", interrupted)
+        words, records = replay._scan(copy(g))
+    monkeypatch.setattr(replay, "_index_fits", lambda _: False)
+    control, reference = replay._scan(g)
+    assert len(seen) >= 4 and torch.equal(words, control)
+    assert sorted(records.tolist()) == sorted(reference.tolist())
 
 
 def test_replay_requires_cuda():
