@@ -830,14 +830,39 @@ the same ordered neighbours, edge orientation, program width, insertion
 order and parent selection. The traversal of attachment components emits
 chords without changing these choices. Omitting that traversal during
 reconstruction therefore gives the same forest by induction on insertions.
-Each extra root is looked up by edge rank and opposite vertex to recover its
-original triangle number. Only after this step does a positive count
-publish the reconstructed range to subsequent kernels on the same stream.
+A replay program looks up each extra root by edge rank and opposite
+vertex while it still knows which edge owns the link. This recovers the
+original triangle number before packing the row. Each slot stores a
+17-bit vertex ID and a signed parent in the same representation as the
+packed forest. A 23-bit parent suffices for up to $2^{22}$ extra roots,
+so a row takes five bytes. With more roots the high part needs a full
+word, bringing the row to eight bytes.
 
-At most $2^{24}$ triples and as many index entries are cached. A miss
-rebuilds all exceptional parents on the requested edge. If a layer needs
-too many links at once, split the unresolved queries and retain answers
-by value through eviction. With $M$ marked pairs, ordered neighbours and
+The cache holds at most $2^{24}$ rows. When the number of edges is
+smaller than that limit, cap the allocation at the sum of the exception
+counts, with a minimum of one row. A miss rebuilds the whole range of an
+edge. If a layer requests too much at once, split its unresolved queries
+and keep the returned answers by value through eviction.
+
+The cache of $S$ slots stores a circular log of consecutive writes. Let
+$h$ count committed rows and $p_e$ be the fixed length of a range. The
+offset for edge $e$ stores zero if unwritten or $a_e+1$ for its last
+logical start. A fill writes logical row $i$ at slot $i$ modulo $S$ and
+advances $h$ only after validating all writes on the same stream. Exactly
+the last $S$ writes survive, or all of them if $h<S$. Thus a positive
+length range is available precisely when its offset is nonzero and
+$h-S \le a_e \le h-p_e$. Losing even the first row makes the whole
+range a miss. Every fill fits within one turn, including ranges crossing
+the physical end. No separate owner IDs or eviction pass are required.
+
+Before a fill could overflow a signed 32-bit offset, subtract a common
+multiple of $S$ from the head and all offsets, clamping negative offsets
+to zero. Subtracting $(\lfloor h/S\rfloor-1)S$ preserves the physical
+locations and ages of all live rows. Expired offsets stay expired. The
+new head is below $2S$ and the following fill ends below $3S$, which
+fits since $S<2^{29}$. This rare operation takes a pass over the edges.
+
+With $M$ marked pairs, ordered neighbours and
 orientation codes take another $10M$ bytes through projection, and extra
 root keys and labels take $12R$ bytes. Keeping these arrays can exceed the
 size of a packed forest on inputs with few exceptional parents.
