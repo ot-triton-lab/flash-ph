@@ -1,10 +1,11 @@
 """The opt-in parent replay path, including checks before global reduction."""
+from copy import copy
 import math
 
 import pytest
 import torch
 
-from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
@@ -37,9 +38,13 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(state[:, 1], -counts)
 
 
-def _link_scan(size, link, trials):
+def _link_scan(size, link, trials, *, reverse=False, lookup=True):
     """Give the link of edge 01 an arbitrary simple graph in a fixed lane order."""
-    order = [(p, i) for i in range(2, size + 2) for p in (0, 1)]
+    if reverse:
+        order = [(0, i) for i in range(2, size + 2)]
+        order += [(1, i) for i in range(size + 1, 1, -1)]
+    else:
+        order = [(p, i) for i in range(2, size + 2) for p in (0, 1)]
     order += [(i + 2, j + 2) for i, j in link]
     e = len(order)
     weight = torch.full((size + 2, size + 2), math.inf)
@@ -48,10 +53,12 @@ def _link_scan(size, link, trials):
     weight = weight.cuda()
     x = torch.arange(size + 2, device="cuda", dtype=torch.float32)[:, None]
     tiles = edges.near_tiles(x, float((size + 2) ** 2))[0]
-    g = rips_stream.build(tiles, x, lambda i, j: weight[i, j])
+    build = rips_stream.build if lookup else graph.build
+    g = build(tiles, x, lambda i, j: weight[i, j])
     rows = g.order.new_tensor([[e, 0, 1, size]])
     group = g.order.new_zeros(1, dtype=torch.int64)
-    args = dict(WIDTH=64, LOOKUP=True, TRIALS=trials, num_warps=1)
+    args = dict(WIDTH=256 if reverse else 64, LOOKUP=lookup, TRIALS=trials,
+                num_warps=2 if reverse else 1)
 
     def run(certify, store):
         roots = g.order.new_empty(e + 1)
@@ -97,6 +104,45 @@ def test_certified_scan_matches_full_search(trials):
     for n, density in [(9, 0.), (13, 1.), (17, .3), (33, .1), (37, .7), (40, .5)]:
         link = [(i, j) for i in range(n) for j in range(i) if rng.random() < density]
         _link_scan(n, link, trials)
+
+
+@cuda
+@pytest.mark.parametrize("connected", [False, True])
+@pytest.mark.parametrize("lookup", [True, False])
+def test_first_parent_outside_the_certified_set(connected, lookup):
+    # Trial scores decrease with lane, so the winner is 8 and 7 is
+    # a common centre. The first parent of 6 is the untested lane 0.
+    link = [(8, j) for j in range(8) if j != 6] + [(7, j) for j in range(1, 7)]
+    link.append((6, 0))
+    if connected:
+        link += [(6, 1), (0, 1)]
+    e, stored, packed = _link_scan(9, link, 8, reverse=True, lookup=lookup)
+    chords = [] if connected else [[~e, 8, 9]]
+    assert stored == (10, ([8, 9], [0, 1]), [[e, 8, 2]] + chords)
+    assert packed == ((1 << 17) | 11, None, chords)
+
+
+@cuda
+def test_certified_batches_keep_all_records(monkeypatch):
+    x = cloud("sphere", 310, 3, 42)
+    limit = edges.squared(1.6)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(replay, "_BATCH", 4096)
+    words, triples = replay._scan(copy(g))
+    sizes = set()
+    run = replay.rips_h2.link_forest.run
+
+    def original(*args, **kw):
+        if kw.pop("CERTIFY"):
+            sizes.add(kw["num_warps"])
+        return run(*args, **kw)
+
+    monkeypatch.setattr(replay.rips_h2.link_forest, "run", original)
+    expected, ordinary = replay._scan(g)
+    assert max(sizes) > 1 and len(triples)
+    assert torch.equal(words, expected)
+    assert sorted(triples.tolist()) == sorted(ordinary.tolist())
 
 
 def test_replay_requires_cuda():

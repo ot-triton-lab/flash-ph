@@ -836,7 +836,8 @@ publish the reconstructed range to subsequent kernels on the same stream.
 
 The scan can also reuse tests made while trying the roots. Let $T$ be the
 tested centres, including the winner $r$, and let $N[v]$ denote the closed
-neighbourhood in the current link. Each lane remembers $B(v)=T\cap N[v]$.
+neighbourhood using ranks below the current edge. Each lane remembers
+$B(v)=T\cap N[v]$.
 The set $U=\bigcap_{t\in T} B(t)$ is a clique inside $N[r]$. All its vertices
 are in the forest from the start. For the next unseen vertex $x$, let $A$
 be its neighbours already in the forest. Then $W=U\cap B(x)$ is a clique
@@ -848,7 +849,8 @@ that may become eligible. If $W$ is nonempty and no remaining seen vertex
 is adjacent to $x$, then $A$ is nonempty and connected. The scan can insert
 $x$ without a chord and defer the first parent lookup to reconstruction.
 Otherwise recover the full attachment. If the first parent belongs to the
-certified subset, the search can start with that whole subset. It reaches
+certified subset, the search can start with that whole subset. Otherwise
+it starts from the first parent alone. Either choice reaches
 the same component, leaving the same first representative of every other
 component. An empty $W$ gives the ordinary search. The mask uses up to eight
 bits of information per lane during one search. It adds no persistent array.
