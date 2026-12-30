@@ -555,6 +555,13 @@ all four weights are positive, and $4|h|^2 = P / D$. If not, the ball is that of
    $g_y \le g_x$ as fourth vertex. A point $s$ is inside the ball of $pqxy$ if
    $D g_s < A c_{xs} + B c_{ys}$. One look-up of $|ys|$ tests $s$ against $y$ and $y$ against $s$.
 
+Steps 2–5 run in batches of edges with the same scan width. Each lane can emit at most
+one common neighbour, so a batch of $b$ edges of width $w$ needs at most $bw$ records.
+We keep $bw \le 2^{26}$, or 1 GiB for four 32-bit integers per record. All bases of an
+edge use the same local list. Once the batch has finished, its parent records and
+tetrahedra are kept, the parent offsets advance by the number of bases in preceding
+batches, and the common-neighbour storage can be reused.
+
 Triangles without a parent are the rows of the first matrix. The flow and the two reductions
 are those of Section 3.7, with tetrahedra in place of chords.
 
