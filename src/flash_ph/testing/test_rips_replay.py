@@ -213,6 +213,63 @@ def test_failed_replay_never_publishes_a_range(wrong_count):
     assert (state[:, 1] <= 0).all()
 
 
+@pytest.fixture
+def octahedra_cache():
+    # Two disjoint octahedra give at least two disconnected links. Each has
+    # just one exceptional vertex, a second root with a known negative label.
+    eye = torch.eye(3, device="cuda")
+    octahedron = torch.cat((eye, -eye))
+    x = torch.cat((octahedron, octahedron + 8))
+    limit = edges.squared(2.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, records = replay._scan(g)
+    root, state = replay._parent_state(words)
+    extra = records[records[:, 0] >= 0]
+    keys = ((extra[:, 0].long() << 32) | extra[:, 1]).sort().values
+    edge = keys >> 32
+    assert len(keys) >= 2 and (state[edge, 1] == -1).all()
+    labels = ~torch.arange(len(keys), device=x.device, dtype=torch.int32)
+    links = replay._Links(g, root, state, keys, labels, root[:0])
+    queries = (edge << 17) | (keys & replay._VERTEX_MASK)
+    return replay._Cache(links, len(keys)), queries, labels
+
+
+@cuda
+@pytest.mark.parametrize("sentinel", [False, True])
+@pytest.mark.parametrize("miss_at,flag", [(0, 2), (128, 3)])
+def test_corrupt_resident_with_cache_miss(octahedra_cache, sentinel, miss_at, flag):
+    cache, queries, labels = octahedra_cache
+    assert torch.equal(cache.resolve(queries[:1]), labels[:1])
+    cache.tree[0, 2] = replay._MISSING if sentinel else cache.links.root[queries[0] >> 17]
+    # An error dominates a miss within one program. A separate program
+    # reporting only the miss sets the low bit alongside the error bit.
+    batch = queries[:1].repeat(129)
+    batch[miss_at] = queries[-1]
+    with pytest.raises(RuntimeError, match="Inconsistent Rips H2 parent range"):
+        cache.resolve(batch)
+    assert int(cache.bad) == flag
+    assert cache.used == cache.n_live == 1
+
+
+@cuda
+def test_append_missing_links_then_reuse_resident_parents(octahedra_cache, monkeypatch):
+    cache, queries, labels = octahedra_cache
+    assert torch.equal(cache.resolve(queries[-1:]), labels[-1:])
+    assert cache.used == cache.n_live == 1
+    first = cache.tree[0].clone()
+    assert torch.equal(cache.resolve(queries), labels)
+    assert cache.used == cache.n_live == len(queries)
+    assert torch.equal(cache.tree[0], first)
+    assert cache.links.state[queries[0] >> 17, 0] == 1
+
+    def unexpected_fill(*args):
+        pytest.fail("A fully resident query tried to refill the cache")
+
+    monkeypatch.setattr(cache, "_fill", unexpected_fill)
+    assert torch.equal(cache.resolve(queries), labels)
+
+
 @cuda
 @pytest.mark.parametrize("trials,fit_all", [(1, False), (8, False), (1, True)])
 def test_reconstructed_parents_and_projection(monkeypatch, trials, fit_all):
