@@ -13,7 +13,7 @@ from flash_ph.kernels.tiles import lower_bound
 
 @triton.jit
 def prepare(IDS, ENDS, CHOICE, ENDPOINTS, STATE, ROWS, KIND, BINS, start, n,
-            WIDTHS: tl.constexpr, B: tl.constexpr):
+            N_WIDTHS: tl.constexpr, B: tl.constexpr):
     """Assign disjoint slots in ID order and restore the scan orientation."""
     i = tl.program_id(0) * B + tl.arange(0, B)
     on = i < n
@@ -31,8 +31,8 @@ def prepare(IDS, ENDS, CHOICE, ENDPOINTS, STATE, ROWS, KIND, BINS, start, n,
     # Same lower bound as RankLookup.by_width, without uploading the
     # width table on each miss. The last bin catches unsupported widths.
     kind = tl.full([B], 0, tl.int32)
-    for k in tl.static_range(len(WIDTHS)):
-        kind += ((code >> 1) > WIDTHS[k]).to(tl.int32)
+    for k in tl.static_range(N_WIDTHS):
+        kind += ((code >> 1) > (32 << k)).to(tl.int32)
     tl.store(KIND + i, kind, on)
     tl.atomic_add(BINS + kind, 1, on, sem="relaxed")
 

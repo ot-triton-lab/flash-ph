@@ -121,6 +121,11 @@ class _Cache:
     def __init__(self, links: _Links, capacity: int):
         if not 0 < capacity < 1 << 29:
             raise ValueError("Invalid parent cache capacity")
+        # Older Triton versions cannot subscript a constexpr tuple. Check
+        # the width sequence once before prepare derives it from its length.
+        self.widths = graph._WIDTHS
+        if not self.widths or any(w != 32 << k for k, w in enumerate(self.widths)):
+            raise ValueError("Rips H2 replay widths must double from 32")
         counts = links.state[:, 1]
         if len(counts) and int(counts.min()) < -capacity:
             raise MemoryError("One Rips link exceeds the parent cache")
@@ -146,6 +151,12 @@ class _Cache:
             keys, t.root, t.state, self.tree, *t.graph.lookup(), y, self.bad, len(keys), B=128)
         return y
 
+    def _has_misses(self) -> bool:
+        status = int(self.bad)
+        if status & ~1:
+            raise RuntimeError("Inconsistent Rips H2 parent range")
+        return status == 1
+
     def _fill(self, ids: Tensor, counts: Tensor, total: int):
         t = self.links
         g = t.graph
@@ -155,17 +166,17 @@ class _Cache:
         # The sum now fits in the cache, hence all offsets fit in int32.
         rows = ids.new_empty((len(ids), 4))
         kind = ids.new_empty(len(ids), dtype=torch.uint8)
-        bins = ids.new_zeros(len(graph._WIDTHS) + 1)
+        bins = ids.new_zeros(len(self.widths) + 1)
         kernels.prepare[(triton.cdiv(len(ids), 128),)](
             ids, counts.cumsum(0, dtype=torch.int32), g.choice, g.endpoints, t.state,
-            rows, kind, bins, start, len(ids), WIDTHS=graph._WIDTHS, B=128)
+            rows, kind, bins, start, len(ids), N_WIDTHS=len(self.widths), B=128)
         order = kind.argsort(stable=True)
         *sizes, overflow = bins.tolist()
         if overflow:
             raise MemoryError("Too many points are close to each other for an exact link search")
         status = t.root.new_zeros(2)
         begin = 0
-        for width, size in zip(graph._WIDTHS, sizes):
+        for width, size in zip(self.widths, sizes):
             if size:
                 kernels.replay[(size,)](
                     order[begin:begin + size], rows, g.near, *g.lookup(), t.root, t.state,
@@ -189,11 +200,8 @@ class _Cache:
     def resolve(self, keys: Tensor) -> Tensor:
         # Keep answers by value: a later sub-batch may evict their entire table.
         y = self._query(keys)
-        status = int(self.bad)
-        if not status:
+        if not self._has_misses():
             return y
-        if status != 1:
-            raise RuntimeError("Inconsistent Rips H2 parent range")
         self.bad.zero_()
         missing = (y == _MISSING).nonzero()[:, 0]
         todo = keys[missing]
@@ -212,7 +220,7 @@ class _Cache:
         else:
             self._fill(ids, counts, total)
             y[missing] = self._query(todo)
-            if int(self.bad):
+            if self._has_misses():
                 raise RuntimeError("Incomplete Rips H2 replay")
         return y
 

@@ -43,6 +43,23 @@ def test_replay_requires_cuda():
         rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")
 
 
+@pytest.mark.parametrize("flag,message", [(1, "Incomplete"), (2, "Inconsistent"), (3, "Inconsistent")])
+def test_replay_retry_flags(monkeypatch, flag, message):
+    root = torch.zeros(1, dtype=torch.int32)
+    state = root.new_tensor([[0, -1]])
+    cache = replay._Cache(replay._Links(None, root, state, root.long(), root, root), 1)
+    flags = iter((1, flag))
+
+    def query(keys):
+        cache.bad.fill_(next(flags))
+        return root.new_full((len(keys),), replay._MISSING)
+
+    monkeypatch.setattr(cache, "_query", query)
+    monkeypatch.setattr(cache, "_fill", lambda *_: None)
+    with pytest.raises(RuntimeError, match=message):
+        cache.resolve(root.long())
+
+
 @pytest.mark.parametrize("width", [1, 4, 120])
 def test_numbered_rows(width):
     rows = torch.arange(7)
@@ -134,7 +151,7 @@ def test_replay_widths_and_slots():
     kind = ids.new_empty(n, dtype=torch.uint8)
     bins = ids.new_zeros(len(graph._WIDTHS) + 1)
     replay.kernels.prepare[(triton.cdiv(n, 128),)](
-        ids, ends, choice, endpoints, state, rows, kind, bins, 77, n, WIDTHS=graph._WIDTHS, B=128)
+        ids, ends, choice, endpoints, state, rows, kind, bins, 77, n, N_WIDTHS=len(graph._WIDTHS), B=128)
     assert torch.equal(state[ids, 0], 77 + ends - counts)
     assert torch.equal(rows[:, 0], ids)
     assert torch.equal(rows[:, 3], lengths[ids])
