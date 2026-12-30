@@ -142,6 +142,7 @@ class _Cache:
 
     def clear(self):
         self.links.state[:, 0].zero_()
+        self.bad.zero_()
         self.head = 0
 
     def _rebase(self):
@@ -168,12 +169,12 @@ class _Cache:
         if self.head + total >= 1 << 31:
             self._rebase()
         base = self.head - self.head % self.capacity
-        t.state[ids, 0] = (self.head + 1 + counts.cumsum(0) - counts).int()
-        code = g.choice[ids].int() & 65535
-        p, q = g.endpoints[ids].T
-        swap = (code & 1) != 0
-        rows = torch.stack((ids, torch.where(swap, q, p), torch.where(swap, p, q), code >> 1), 1)
         try:
+            t.state[ids, 0] = (self.head + 1 + counts.cumsum(0) - counts).int()
+            code = g.choice[ids].int() & 65535
+            p, q = g.endpoints[ids].T
+            swap = (code & 1) != 0
+            rows = torch.stack((ids, torch.where(swap, q, p), torch.where(swap, p, q), code >> 1), 1)
             for order, options in g.by_width(rows):
                 kernels.replay[(len(order),)](
                     order, rows, g.near, *g.lookup(), t.root, t.state, *self.tree, self.bad,

@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
@@ -58,7 +58,7 @@ def test_wrapped_range_and_stamp_rebase(monkeypatch, wide):
     labels = ~torch.arange(5, dtype=torch.int32, device=x.device)
     if wide:
         monkeypatch.setattr(rips_stream, "_NARROW_ROOTS", 4)
-        labels -= 1 << 22
+        labels -= (1 << 31) - 1 - len(labels)
     else:
         labels -= (1 << 22) - 5
     links = replay._Links(g, root, state, keys, labels, root[:0])
@@ -94,12 +94,65 @@ def test_wrapped_range_and_stamp_rebase(monkeypatch, wide):
     cache.clear()
     assert not state[:, 0].any() and cache.head == 0
     check(singles)
-    # A failed write has already reached the old ranges. No offset
-    # may publish that partial replacement.
-    keys.fill_(-1)
-    with pytest.raises(RuntimeError, match="Unnumbered root"):
-        cache.resolve(queries[triple])
+    # An allocation error after assigning stamps must not make them
+    # visible when some other fill advances the head past them.
+    def fail(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("prepare")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "stack", fail)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="prepare"):
+            check(triple)
     assert not state[:, 0].any() and cache.head == 0
+    check(singles)
+    check(triple)
+    for invalid in (-1, 2**63 - 1):
+        cache.clear()
+        check(singles)
+        saved = keys.clone()
+        keys.fill_(invalid)
+        with pytest.raises(RuntimeError, match="Unnumbered root"):
+            cache.resolve(queries[triple])
+        assert not state[:, 0].any() and cache.head == 0
+        keys.copy_(saved)
+        check(triple)
+
+
+@cuda
+def test_packed_replay_uses_high_vertex_bits():
+    # The active link is the path 2--3--4 with first root 2. Move this
+    # five-vertex tile past 2**16 without building any pairs in the gap.
+    g = graph.RankLookup()
+    offset = 1 << 16
+    g.points = torch.zeros((offset + 5, 1), device="cuda")
+    ids = torch.arange(5, dtype=torch.int32, device="cuda") + offset
+    g.degree = 4
+    blocks = offset // 32 + 1
+    g.table = ids.new_full((blocks * blocks,), -1)
+    g.table[-1] = 0
+    pairs = [(0, 2), (1, 2), (0, 3), (1, 3), (0, 4), (1, 4), (2, 3), (3, 4), (0, 1)]
+    g.endpoints = ids.new_tensor(pairs) + offset
+    ranks, sides = [], []
+    for i in range(32):
+        side = len(ranks) << 32
+        for j in range(5):
+            edge = tuple(sorted((i, j)))
+            if edge in pairs:
+                side |= 1 << j
+                ranks.append(pairs.index(edge))
+        sides.append(side)
+    g.rank, g.sides = ids.new_tensor(ranks), ids.new_tensor(sides, dtype=torch.int64)
+    g.ptr, g.vertex = ids.new_zeros(offset + 6), ids[:0]
+    g.near = ids[2:]
+    g.choice = ids.new_full((9,), 6, dtype=torch.int16)
+    root, state = ids.new_full((9,), -1), ids.new_zeros((9, 2))
+    root[8], state[8, 1] = offset + 2, -1
+    links = replay._Links(g, root, state, ids[:0].long(), ids[:0], ids[:0])
+    cache = replay._Cache(links, 1)
+    key = (8 << 17) | ids[-1:].long()
+    assert torch.equal(cache.resolve(key), ids[3:4])
+    assert cache.tree.high.item() == 3
+    assert torch.equal(cache.resolve(key), ids[3:4]) and cache.head == 1
 
 
 def test_replay_requires_cuda():
