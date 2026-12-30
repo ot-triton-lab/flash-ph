@@ -81,6 +81,46 @@ def test_scan_rank_filter(monkeypatch, kind, n, radius):
 
 
 @cuda
+def test_sparse_graph_skips_rank_filter(monkeypatch):
+    """A large free-memory reading alone cannot justify a quadratic workspace."""
+    x = torch.arange(257, device="cuda", dtype=torch.float32)[:, None]
+    limit = edges.squared(1.1)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(replay, "_BATCH", 127)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (1 << 30, 1 << 30))
+    assert len(g.order) > replay._BATCH and len(g.length) == 256
+    assert not replay._index_fits(g)
+
+
+@cuda
+def test_rank_filter_allocation_failure(monkeypatch):
+    x = cloud("sphere", 42, 3, 3)
+    limit = edges.squared(1.7)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(replay, "_BATCH", 97)
+    calls = []
+    allocate = torch.Tensor.new_zeros
+
+    def bounded(t, size, *args, **kw):
+        if kw.get("dtype") == torch.uint8 and size == (len(x), 64):
+            calls.append(size)
+            raise torch.cuda.OutOfMemoryError("rank index")
+        return allocate(t, size, *args, **kw)
+
+    assert replay._index_fits(g)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(torch.Tensor, "new_zeros", bounded)
+        actual, records = replay._scan(copy(g))
+    assert calls == [(len(x), 64)]
+    monkeypatch.setattr(replay, "_index_fits", lambda _: False)
+    expected, ordinary = replay._scan(g)
+    assert torch.equal(actual, expected)
+    assert sorted(records.tolist()) == sorted(ordinary.tolist())
+
+
+@cuda
 def test_mixed_rank_lookups(monkeypatch):
     # Run indexed and ordinary programs on the same batch. Padding a small
     # graph preserves the relative priority of all active lanes.
