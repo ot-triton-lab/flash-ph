@@ -50,10 +50,10 @@ def test_scan_rank_filter(monkeypatch, kind, n, radius):
     assert not replay._index_fits(g)
     monkeypatch.setattr(replay, "_BATCH", 257)
     need = n * ((n + 31) // 32) * 32
-    monkeypatch.setattr(edges, "free_bytes", lambda _: 4 * need - 1)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (4 * need - 1, 8 * need))
     assert not replay._index_fits(g)
     control, reference = replay._scan(copy(g))
-    monkeypatch.setattr(edges, "free_bytes", lambda _: 4 * need)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (4 * need, 8 * need))
     assert replay._index_fits(g)
     observed = []
     run = replay.rips_h2.link_forest.run
@@ -68,7 +68,7 @@ def test_scan_rank_filter(monkeypatch, kind, n, radius):
         ctx.setattr(replay.rips_h2.link_forest, "run", capture)
         words, records = replay._scan(copy(g))
     tags, = observed
-    assert tags.nbytes == need
+    assert tags.nbytes == need and int(tags.max()) > 127
     target = torch.zeros_like(tags)
     i, j = g.endpoints[:len(words)].T
     unit = (len(words) + 254) // 255
@@ -77,6 +77,38 @@ def test_scan_rank_filter(monkeypatch, kind, n, radius):
     target[j, i] = bins
     assert torch.equal(tags, target)
     assert torch.equal(words, control)
+    assert sorted(records.tolist()) == sorted(reference.tolist())
+
+
+@cuda
+def test_mixed_rank_lookups(monkeypatch):
+    # Run indexed and ordinary programs on the same batch. Padding a small
+    # graph preserves the relative priority of all active lanes.
+    x = cloud("sphere", 42, 3, 3)
+    limit = edges.squared(1.7)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    expected, reference = replay._scan(copy(g))
+    seen = set()
+    run = replay.rips_h2.link_forest.run
+
+    def groups(rows):
+        order = torch.arange(len(rows), device=rows.device)
+        mid = len(order) // 2
+        assert 0 < mid < len(order)
+        yield order[:mid], dict(LOOKUP=True, WIDTH=128, num_warps=1)
+        yield order[mid:], dict(LOOKUP=True, WIDTH=8192, num_warps=32)
+
+    def check(*args, **kwargs):
+        seen.add((kwargs["WIDTH"], kwargs.get("CODES") is not None))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(g, "by_width", groups)
+    monkeypatch.setattr(replay, "_index_fits", lambda _: True)
+    monkeypatch.setattr(replay.rips_h2.link_forest, "run", check)
+    actual, records = replay._scan(g)
+    assert seen == {(128, True), (8192, False)}
+    assert torch.equal(actual, expected)
     assert sorted(records.tolist()) == sorted(reference.tolist())
 
 

@@ -3,7 +3,8 @@
 The scan retains a root and exception count per edge, additional roots (H1
 relations) and chords (H2 relations). Only a column that reaches an exception
 needs its link's parent table. Replay uses the same orientation, rank, width and
-insertion order. See ALGORITHM.md for the space and filtration constraints.
+insertion order. A dense one-byte rank index may accelerate larger scans
+when its temporary storage fits. See ALGORITHM.md for the memory limits.
 """
 from __future__ import annotations
 
@@ -65,7 +66,8 @@ def _index_fits(g: CompactGraph) -> bool:
     # when the device has enough memory for a much larger dense matrix.
     graph_bytes = sum(t.nbytes for t in (g.endpoints, g.length, g.ptr, g.rank, g.near,
                                          g.near_rank, g.choice, g.table, g.sides, g.order))
-    return size <= 2 * graph_bytes and size <= edges.free_bytes(g.order.device) // 4
+    # Cached PyTorch blocks are unavailable to the driver for local memory.
+    return size <= 2 * graph_bytes and size <= torch.cuda.mem_get_info(g.order.device)[0] // 4
 
 
 def _batches(g: CompactGraph, indexed: bool) -> tuple[Tensor, list[Tensor]]:
