@@ -470,10 +470,19 @@ The test of Section 3.3 must prove that each such link is nonempty and connected
 using exact rank comparisons for links left open by the bitmaps. A nonempty link
 prevents a new H0 merge or H1 birth. A connected link leaves no critical triangle
 to end H1 or start H2. Induction over the later edges therefore proves that the
-diagrams are complete. This check still takes quadratic space for pair ordering
-and ranks, but stores no parents or chords of the later links. It budgets 72
-bytes per pair against available memory, with ordinary graph growth as a fallback
-if allocation fails.
+diagrams are complete. The check still takes quadratic space. It keeps an
+eight-byte witness slot per pair and builds no parent forests for later links.
+
+When the estimated 72 bytes per pair for a single sort do not fit, the check
+can sort two consecutive halves of the upper triangle. It releases the endpoints
+after computing the squares and regenerates them after sorting. The rank of a
+pair within its half increases by the number of earlier pairs in the other half.
+This counts strictly smaller squares for the left half and smaller or equal
+squares for the right half, so the stable order is unchanged. Each pair needs one
+binary search in the other half.
+The two-run path estimates 44 bytes per pair and holds fewer adjacency bitmaps.
+These estimates select a schedule. A failed allocation or an inconclusive
+check leaves the ordinary graph growth in charge.
 
 If a link is disconnected, or if no search proves completion,
 the graph is extended to about four times as many edges. If all H2 classes left started below half

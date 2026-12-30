@@ -21,6 +21,11 @@ _BIT_BYTES = 1 << 32
 # Allow for the stable sort of float64 lengths with int64 positions and its
 # workspace, or the rank matrix, endpoints, witnesses and growing bitmaps.
 _SUFFIX_BYTES = 72
+# For two runs, keep the 8-byte input and the first half's 16-byte sorted
+# pairs of (square, position). Only half the sort output and workspace
+# are still needed. Free the original endpoints before either sort.
+_SPLIT_BYTES = 8 + 16 // 2 + (_SUFFIX_BYTES - 8 - 8) // 2
+_MERGE_CHUNK = 1 << 21
 
 
 def _add_bits(bits: Tensor, graph: Tensor, i: Tensor, j: Tensor) -> None:
@@ -107,16 +112,43 @@ def _ranks(n: int, ends: Tensor) -> Tensor:
     return ranks
 
 
-def _ordered_pairs(points: Tensor, first: int, limit: float) -> Tensor | None:
+def _ordered_pairs(points: Tensor, first: int, limit: float, *, split: bool = False) -> Tensor | None:
     """All edges in the order of Rips.is_witness, including ties."""
     n = len(points)
     # A row-major upper triangle gives Late.keys order without a second sort.
     i, j = torch.triu_indices(n, n, 1, dtype=torch.int32, device=points.device)
-    squares, order = pair_squares(points, i, j).sort(stable=True)
-    if int(torch.searchsorted(squares, limit)) != first or not squares[-1].sqrt().float().isfinite():
-        return None
+    squares = pair_squares(points, i, j)
+    if not split or len(squares) < 2:
+        values, order = squares.sort(stable=True)
+        del squares
+        if int(torch.searchsorted(values, limit)) != first or not values[-1].sqrt().float().isfinite():
+            return None
+        del values
+        return torch.stack((i[order], j[order]), 1)
+
+    # Regenerate the endpoints after sorting. Sort consecutive halves so
+    # that all left-hand indices precede all right-hand ones on a tie.
+    del i, j
+    mid = len(squares) // 2
+    left, lo = squares[:mid].sort(stable=True)
+    right, hi = squares[mid:].sort(stable=True)
     del squares
-    return torch.stack((i[order], j[order]), 1)
+    before = torch.searchsorted(left, limit) + torch.searchsorted(right, limit)
+    if int(before) != first or not torch.maximum(left[-1], right[-1]).sqrt().float().isfinite():
+        return None
+    i, j = torch.triu_indices(n, n, 1, dtype=torch.int32, device=points.device)
+    ends = i.new_empty((len(i), 2))
+    for values, order, other, base in ((left, lo, right, 0), (right, hi, left, mid)):
+        for start in range(0, len(values), _MERGE_CHUNK):
+            stop = min(start + _MERGE_CHUNK, len(values))
+            # Global rank is the local rank plus the number of preceding
+            # entries in the other run. Only the right run counts ties.
+            rank = torch.searchsorted(other, values[start:stop], right=base != 0)
+            rank += torch.arange(start, stop, device=rank.device)
+            at = order[start:stop] + base
+            ends[rank, 0] = i[at]
+            ends[rank, 1] = j[at]
+    return ends
 
 
 def connected_suffix(points: Tensor, first: int, limit: float) -> bool:
@@ -125,12 +157,17 @@ def connected_suffix(points: Tensor, first: int, limit: float) -> bool:
     The prefix contains exactly the edges with squared distances below limit.
     Only a rank matrix and growing adjacency bitmaps are needed to test the
     remaining links. A failed test leaves the ordinary graph growth in charge.
+    The caller checks that no H2 class survives before using this certificate.
     """
     n = len(points)
     end = n * (n - 1) // 2
-    if not 0 < first < end or n > _BIT_POINTS or _SUFFIX_BYTES * end > free_bytes(points.device):
+    if not 0 < first < end or n > _BIT_POINTS:
         return False
-    ends = _ordered_pairs(points, first, limit)
+    free = free_bytes(points.device)
+    if _SPLIT_BYTES * end > free:
+        return False
+    split = _SUFFIX_BYTES * end > free
+    ends = _ordered_pairs(points, first, limit, split=split)
     if ends is None:
         return False
     ranks = _ranks(n, ends)
@@ -141,7 +178,9 @@ def connected_suffix(points: Tensor, first: int, limit: float) -> bool:
     back = round(math.log(3) / math.log(RATIO))
     # At most 33 matrices including the initial one. At n = 32,768 this
     # keeps every bit index in signed int32, even in the last matrix.
-    held = min(_BIT_GRAPHS, 32, max(1, _BIT_BYTES // (4 * n * words) - 2))
+    # Under the tighter budget also reduce the number of bitmaps held together.
+    cap = 16 if split else 32
+    held = min(_BIT_GRAPHS, cap, max(1, _BIT_BYTES // (4 * n * words) - 2))
     bounds = _bounds(first, end)
     base = ends.new_zeros((1, n, words))
     _add_bits(base, ends.new_zeros(first), *ends[:first].T)

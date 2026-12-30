@@ -44,7 +44,11 @@ def _last_failure(n, ordered):
 @pytest.mark.parametrize("kind,n", [
     ("uniform", 31), ("uniform", 32), ("uniform", 33), ("grid", 65), ("uniform", 96),
 ])
-def test_suffix_by_explicit_links(monkeypatch, kind, n):
+@pytest.mark.parametrize("split", [False, True])
+def test_suffix_by_explicit_links(monkeypatch, kind, n, split):
+    if split:
+        memory = rips_bits._SPLIT_BYTES * (n * (n - 1) // 2)
+        monkeypatch.setattr(rips_bits, "free_bytes", lambda device: memory)
     points = cloud(kind, n, 4, 19)
     if kind == "grid":
         points[-1] = points[0]
@@ -55,25 +59,63 @@ def test_suffix_by_explicit_links(monkeypatch, kind, n):
         first = sum(s < limit for s, i, j in ordered)
         if not first:
             continue
-        ends = rips_bits._ordered_pairs(points, first, limit)
+        ends = rips_bits._ordered_pairs(points, first, limit, split=split)
         assert ends.tolist() == [[i, j] for s, i, j in ordered]
         for held in (2, 32):
             monkeypatch.setattr(rips_bits, "_BIT_GRAPHS", held)
             assert rips_bits.connected_suffix(points, first, limit) == (first > last)
 
 
-def test_suffix_order_before_rounding():
+@pytest.mark.parametrize("split", [False, True])
+def test_suffix_order_before_rounding(split):
     # The first three lengths round to 1 in float32. Two squares tie in
     # float64 and (0, 1), first by vertex number, has the larger square.
     x = torch.tensor([[0., 0.], [1., 2. ** -13], [0., 1.], [-1., 0.]], device="cuda")
-    ends = rips_bits._ordered_pairs(x, 2, 1 + 2. ** -27)
+    ends = rips_bits._ordered_pairs(x, 2, 1 + 2. ** -27, split=split)
     assert ends[:3].tolist() == [[0, 2], [0, 3], [0, 1]]
 
 
-def test_suffix_exact_pass(monkeypatch):
+@pytest.mark.parametrize("n", [31, 32, 65, 66])
+def test_split_pair_order(monkeypatch, n):
+    # Each positive distance recurs across rows. Ties cross both the
+    # midpoint of the upper triangle and the small merge chunks.
+    points = torch.arange(n, device="cuda", dtype=torch.float32)[:, None]
+    first = n - 1
+    ordered = _order(points)
+    monkeypatch.setattr(rips_bits, "_MERGE_CHUNK", 37)
+    ends = rips_bits._ordered_pairs(points, first, 4., split=True)
+    assert ends.tolist() == [[i, j] for s, i, j in ordered]
+    assert rips_bits._ordered_pairs(points, first + 1, 4., split=True) is None
+
+
+def test_split_budget(monkeypatch):
+    n = 65
+    points = torch.arange(n, device="cuda", dtype=torch.float32)[:, None]
+    pairs = n * (n - 1) // 2
+    seen = []
+    original = rips_bits._ordered_pairs
+
+    def observe(*args, split=False):
+        seen.append(split)
+        return original(*args, split=split)
+
+    monkeypatch.setattr(rips_bits, "_ordered_pairs", observe)
+    minimum = rips_bits._SPLIT_BYTES * pairs
+    budgets = [(minimum - 1, False), (minimum, True), (rips_bits._SUFFIX_BYTES * pairs, True)]
+    for budget, expected in budgets:
+        monkeypatch.setattr(rips_bits, "free_bytes", lambda device: budget)
+        assert rips_bits.connected_suffix(points, n - 1, 4.) == expected
+    assert seen == [True, False]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_suffix_exact_pass(monkeypatch, split):
     # Only adjacent points are in the prefix. A single wide batch leaves
     # pairs like (0, 64) with no common neighbour until the exact pass.
     points = torch.arange(65, device="cuda", dtype=torch.float32)[:, None]
+    if split:
+        pairs = len(points) * (len(points) - 1) // 2
+        monkeypatch.setattr(rips_bits, "free_bytes", lambda device: rips_bits._SPLIT_BYTES * pairs)
     monkeypatch.setattr(rips_bits, "RATIO", 100.)
     assert rips_bits.connected_suffix(points, 64, 4.)
     assert not rips_bits.connected_suffix(points, 65, 4.)
