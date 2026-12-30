@@ -204,6 +204,107 @@ def test_triangle_flow():
     assert actual.tolist() == sorted(expected)
 
 
+def test_retry_only_overflowed_columns(monkeypatch):
+    """Discard partial answers and restore column numbers after two compactions."""
+    g, ends, _, search = _search(cloud("sphere", 51, 4, 1))
+    monkeypatch.setattr(h2, "_STACK", 8192)
+    expected = h2._flow(g, ends, search, search.cells)
+    sources = torch.unique_consecutive(expected >> 32)
+    assert len(sources) >= 2
+    cells = search.cells[sources[torch.arange(9, device=ends.device) % len(sources)]]
+    expected = h2._flow(g, ends, search, cells)
+    calls = []
+    run = h2.kernels.flow.run
+
+    def overflow(*args, **kwargs):
+        result = run(*args, **kwargs)
+        stack, size, lost = args[-3:]
+        assert not int(lost[0])
+        ids = args[-4]
+        wanted = [None, [1, 4, 5, 7], [1, 7]][len(calls)]
+        if wanted is None:
+            assert ids is None
+        else:
+            assert ids.tolist() == wanted
+            assert torch.equal(args[0], cells[ids])
+        calls.append((len(stack), size))
+        if len(calls) <= 2:
+            # A partial column can have valid terminal hits before it overflows.
+            bad = [1, 4, 5, 7] if len(calls) == 1 else [0, 3]
+            lost[0] = 1
+            for col in bad:
+                lost[1 + col] = 1
+                stack[col, 0] = ~((col << 32) | 1234567)
+        return result
+
+    monkeypatch.setattr(h2.kernels.flow, "run", overflow)
+    monkeypatch.setattr(h2, "_FULL_RETRY", 0)
+    assert torch.equal(h2._flow(g, ends, search, cells), expected)
+    assert calls == [(9, 8192), (4, 16384), (2, 32768)]
+
+
+def test_mixed_stack_limits(monkeypatch):
+    g, ends, _, search = _search(cloud("sphere", 80, 5, 2))
+    cells = search.cells
+    assert len(cells) > 32
+    monkeypatch.setattr(h2, "_FULL_RETRY", 0)
+    monkeypatch.setattr(h2, "_STACK", 8192)
+    expected = h2._flow(g, ends, search, cells)
+    run = h2.kernels.flow.run
+    launches = []
+
+    def traced(*args, **kwargs):
+        result = run(*args, **kwargs)
+        stack, size, lost = args[-3:]
+        failures = int(lost[1:].sum())
+        assert bool(lost[0]) == bool(failures)
+        assert len(stack) <= max(1, h1._MAX_ENTRIES // size)
+        launches.append((len(stack), failures))
+        return result
+
+    monkeypatch.setattr(h2, "_STACK", 4)
+    monkeypatch.setattr(h1, "_MAX_ENTRIES", 128)
+    monkeypatch.setattr(h2.kernels.flow, "run", traced)
+    assert torch.equal(h2._flow(g, ends, search, cells), expected)
+    assert any(0 < bad < total for total, bad in launches)
+    assert any(bad == total for total, bad in launches)
+    assert sum(total - bad for total, bad in launches) == len(cells)
+
+
+@pytest.mark.parametrize("room", [31, 32])
+def test_whole_stack_retry_limit(monkeypatch, room):
+    # Two columns at the next capacity take exactly 32 entries.
+    g, ends, _, search = _search(cloud("sphere", 51, 4, 1))
+    cells = search.cells[:2]
+    assert len(cells) == 2
+    monkeypatch.setattr(h2, "_STACK", 8)
+    monkeypatch.setattr(h2, "_FULL_RETRY", room)
+    calls = []
+
+    def fake(*args, **kwargs):
+        ids, stack, size, lost = args[-4:]
+        calls.append((len(stack), size))
+        if size == 8:
+            lost[0] = lost[2] = 1
+            stack[0, 0] = ~1
+            stack[1, 0] = ~((1 << 32) | 99)
+        else:
+            columns = torch.arange(2, device=ends.device) if ids is None else ids
+            stack[:, 0] = ~((columns << 32) | (columns + 1))
+
+    monkeypatch.setattr(h2.kernels.flow, "run", fake)
+    assert h2._flow(g, ends, search, cells).tolist() == [1, (1 << 32) | 2]
+    assert calls == [(2, 8), (1 if room < 32 else 2, 16)]
+
+
+def test_join_nonconsecutive_columns():
+    def column(index, count):
+        return (index << 32) + torch.arange(count, device="cuda")
+    a, b, c = column(1, 517), column(3, 1), column(8, 259)
+    merged = h2._join_columns([b, torch.cat((a, c))], 10)
+    assert torch.equal(merged, torch.cat((a, b, c)))
+
+
 def test_small_limits(monkeypatch):
     """Force a second emission, stack growth and binary searches."""
     points = cloud("sphere", 30, 4, 5)

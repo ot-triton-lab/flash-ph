@@ -19,6 +19,7 @@ import math
 
 import torch
 from torch import Tensor
+import triton
 
 from flash_ph import h1, planner, rips_bits
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
@@ -31,6 +32,9 @@ from flash_ph.rips_stream import HostForest, PackedTree
 
 # Initial space per column for pending triangles and output entries.
 _STACK = 128
+# Reissuing a small batch avoids filtering and merging the completed columns.
+# Limit such retries to 64 MiB of int64 stack entries.
+_FULL_RETRY = 1 << 23
 # Fewest tetrahedra in the first part of the second reduction.
 _FIRST = 512
 # A graph takes about this many times longer than for H1. The search for later triangles may
@@ -55,38 +59,81 @@ def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple
     return triangles[order], size
 
 
+def _join_columns(pieces: list[Tensor], count: int) -> Tensor:
+    """Each column finished in exactly one sorted piece. Restore column order."""
+    if len(pieces) == 1:
+        return pieces[0]
+    # Empty columns have zero length. No two pieces can set the same interval.
+    begin, end = pieces[0].new_zeros((2, count))
+    for keys in pieces:
+        kernels.column_bounds[(triton.cdiv(len(keys), 256),)](
+            keys, begin, end, len(keys), BLOCK=256)
+    # The cumulative length gives each column's new exclusive end. Its
+    # displacement is the same at every position in the original interval.
+    shift = (end - begin).cumsum(0) - end
+    result = pieces[0].new_empty(sum(map(len, pieces)))
+    for keys in pieces:
+        kernels.place_columns[(triton.cdiv(len(keys), 256),)](
+            keys, shift, result, len(keys), BLOCK=256)
+    return result
+
+
 def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
     """Boundaries of tetrahedra as keys ``column << 32 | triangle``, without parents.
 
-    If any column runs out of space, repeat with twice the stack.
+    Double the stack on overflow. For large retries, keep completed columns
+    and only restart the columns whose stacks filled.
     """
     packed = isinstance(search.tree, PackedTree)
     tree, high = search.tree if packed else (search.tree, None)
-    size, begin = max(4, _STACK), 0
-    done = [ends.new_empty(0, dtype=torch.long)]
-    while begin < len(cells):
-        part = cells[begin:begin + max(1, h1._MAX_ENTRIES // size)]
-        stack = ends.new_zeros((len(part), size), dtype=torch.long)
-        lost = ends.new_zeros(1)
-        kernels.flow[(len(part),)](
-            part, ends, search.root, search.start, tree, high, *graph.lookup(), stack, size,
-            lost, LOOKUP=len(graph.table) > 0, num_warps=1)
-        status = int(lost)
-        if status > 1:
-            raise RuntimeError("H2 gradient is inconsistent, please report this input")
-        if status:
-            del stack
-            size *= 2
-            if size >= 1 << 31:
-                raise MemoryError("Too many entries in one H2 boundary")
-        else:
-            # The next batch and the sort may each need another large buffer.
+    first = max(4, _STACK)
+    batch = max(1, h1._MAX_ENTRIES // first)
+    done = []
+    for begin in range(0, len(cells), batch):
+        group = cells[begin:begin + batch]
+        pending = [(None, first)]
+        pieces = []
+        while pending:
+            ids, size = pending.pop()
+            part = group if ids is None else group[ids]
+            stack = ends.new_zeros((len(part), size), dtype=torch.long)
+            lost = ends.new_zeros(len(part) + 1)
+            kernels.flow[(len(part),)](
+                part, ends, search.root, search.start, tree, high, *graph.lookup(), ids, stack, size,
+                lost, LOOKUP=len(graph.table) > 0, num_warps=1)
+            status = int(lost[0])
+            if status > 1:
+                raise RuntimeError("H2 gradient is inconsistent, please report this input")
+            if status:
+                larger = 2 * size
+                if larger >= 1 << 31:
+                    raise MemoryError("Too many entries in one H2 boundary")
+                if len(part) == 1 or len(part) * larger <= min(_FULL_RETRY, h1._MAX_ENTRIES):
+                    del stack
+                    pending.append((ids, larger))
+                    continue
+                failed = lost[1:].nonzero()[:, 0]
+                retry = failed if ids is None else ids[failed]
+                limit = max(1, h1._MAX_ENTRIES // larger)
+                pending.extend((chunk, larger) for chunk in retry.split(limit))
+                if len(failed) == len(part):
+                    del stack
+                    continue
+                # A failed column may already have written terminal faces.
+                stack.index_fill_(0, failed, 0)
             keys = stack[stack < 0]
             del stack
-            done.append((begin << 32) + cancel_pairs(keys.bitwise_not_()))
+            if len(keys):
+                keys = cancel_pairs(keys.bitwise_not_())
+                if len(keys):
+                    pieces.append(keys)
             del keys
-            begin += len(part)
-    return torch.cat(done)
+        if pieces:
+            done.append(_join_columns(pieces, len(group)).add_(begin << 32))
+            pieces.clear()
+    if not done:
+        return ends.new_empty(0, dtype=torch.long)
+    return done[0] if len(done) == 1 else torch.cat(done)
 
 
 def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor):
