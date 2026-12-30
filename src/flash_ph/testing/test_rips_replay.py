@@ -54,6 +54,17 @@ def test_numbered_rows(width):
 
 
 @cuda
+def test_cancel_runs_across_programs():
+    lengths = torch.tensor([1, 2, 3, 4, 5, 126, 127, 128, 129, 255, 256, 257, 2048, 4097])
+    keys = torch.arange(len(lengths))
+    keys[-1] = torch.iinfo(torch.int64).max
+    entries = keys.repeat_interleave(lengths).flip(0).cuda()
+    assert torch.equal(replay.cancel_pairs(entries).cpu(), keys[lengths % 2 == 1])
+    assert torch.equal(replay.cancel_pairs(entries[:1]), entries[:1])
+    assert not len(replay.cancel_pairs(entries[:0]))
+
+
+@cuda
 def test_explicit_scope():
     x = torch.eye(3, device="cuda")
     with pytest.raises(ValueError, match="finite cutoff"):
@@ -181,3 +192,12 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     full = h2._flow(ref, ends, z._replace(tree=table), cells)
     projected = replay._block(cache, cells, 8) - 1
     assert torch.equal(projected, full)
+    # Reserve faces and hits from several programs in a single layer. Equal
+    # triangles in different local columns must survive independently.
+    cache.clear()
+    cache = replay._Cache(links, int(z.start[:, 1].sum()))
+    copies = 128 // len(cells) + 1
+    offsets = (torch.arange(copies, device=x.device) * len(cells)) << 32
+    expected = (offsets[:, None] + full).flatten()
+    projected = replay._project(cache, cells.repeat(copies, 1), replay._LAYER) - 1
+    assert torch.equal(projected, expected)
