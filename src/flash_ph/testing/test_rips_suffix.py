@@ -1,6 +1,7 @@
 """Check the optional full Rips certificate against explicit earlier links."""
 from itertools import combinations
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -122,6 +123,27 @@ def test_suffix_exact_pass(monkeypatch, split):
     # The first edge between the two groups has an empty earlier link.
     points[32:] += 100
     assert not rips_bits.connected_suffix(points, 63, 4.)
+
+
+@pytest.mark.parametrize("words", [512, 1024])
+def test_wide_exact_suffix(monkeypatch, words):
+    """Exercise both wide launches without a quadratic test fixture."""
+    points = torch.arange(17, device="cuda", dtype=torch.float32)[:, None]
+    run = rips_bits.kernels.connected_links.run
+    launches = []
+
+    def observe(*args, **kw):
+        if kw["EXACT"]:
+            launches.append((kw["WORDS"], kw["num_warps"]))
+        return run(*args, **kw)
+
+    monkeypatch.setattr(rips_bits, "triton", SimpleNamespace(next_power_of_2=lambda _: words))
+    monkeypatch.setattr(rips_bits, "RATIO", 100.)
+    monkeypatch.setattr(rips_bits.kernels.connected_links, "run", observe)
+    assert rips_bits.connected_suffix(points, 16, 4.)
+    assert launches and set(launches) == {(words, words // 32)}
+    points[8:] += 100
+    assert not rips_bits.connected_suffix(points, 15, 4.)
 
 
 def test_suffix_budget(monkeypatch):
