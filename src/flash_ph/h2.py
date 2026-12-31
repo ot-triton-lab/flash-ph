@@ -28,6 +28,7 @@ from flash_ph.geometry import CellSearch as Search
 from flash_ph.graph import Graph, build
 from flash_ph.kernels import h2 as kernels
 from flash_ph.late import Late
+from flash_ph.planner import Strategy
 from flash_ph.rips_stream import HostForest, PackedTree
 
 # Initial space per column for pending triangles and output entries.
@@ -37,14 +38,11 @@ _STACK = 128
 _FULL_RETRY = 1 << 23
 # Fewest tetrahedra in the first part of the second reduction.
 _FIRST = 512
-# A graph takes about this many times longer than for H1. The search for later triangles may
-# take as long as the next graph.
-_SEARCH = 16
 # Largest number of pairs for each edge of the graph if all of them are searched at once.
 _WHOLE = 32
 
 # Below this size, building only the usual short prefixes is inexpensive.
-_COVER_MIN = 1 << 16
+_COVER_MIN = planner.COVER_MIN
 
 
 def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple[Tensor, Tensor]:
@@ -183,19 +181,13 @@ def _killers(births: Tensor, rows: int, count: int, columns, *, compact=False) -
 
 def _settled(late: Late, graph: Graph, limit: float) -> bool:
     """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
-    kind, n, E = late.kind, late.n, len(graph.length)
-    pairs = n * (n - 1) // 2
-    fits = kind.lune and pairs <= min(planner.LARGE_PAIRS, planner.edge_budget(late.points))
-    few = fits and pairs <= _WHOLE * E
-    most = 2 * pairs if few else _SEARCH * planner.blocks_for(4 * E, n)
-    found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
+    kind, E = late.kind, len(graph.length)
+    plan = planner.h2_suffix(late, E, _WHOLE)
+    found = h1._beyond(graph, limit, late, plan.blocks, kind.critical_triangles)
     if found is not None:
         return not len(found[1])
-    if not few:
-        # The next graph targets four times as many edges. If the full
-        # graph exceeds either limit, the cheaper connectivity check may
-        # still fit. It has its own workspace guard.
-        if kind.lune and late.cutoff == math.inf and not fits and pairs <= _WHOLE * 4 * E:
+    if not plan.whole_graph:
+        if plan.check_links:
             try:
                 return rips_bits.connected_suffix(late.points, E, limit)
             except torch.cuda.OutOfMemoryError:
@@ -250,14 +242,20 @@ def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor
 
     Beside the rules for ``h1.py``, ``late.kind`` has a search ``tetrahedra``.
     """
+    # Direct callers include the adaptive subsample and sparse Replay fallback.
+    plan = planner.strategy(late, 2, unbounded=False, prefer_prefix=prefer_prefix,
+                            rips_min=_COVER_MIN)
+    return solve(late, plan)
+
+
+def solve(late: Late, plan: Strategy) -> tuple[Tensor, Tensor, Tensor]:
+    """Run a prepared H2 search. Every extension retains the original cutoff."""
     kind, points, cutoff = late.kind, late.points, late.cutoff
-    if not kind.lune and late.d < 3:
+    if plan is Strategy.PLANAR_CECH:
         # A union of balls in the plane has no H2.
         merges, first = h1.h0_h1(late)
         return merges, first, first[:0]
-    if (kind.lune and cutoff == math.inf and late.d == 3
-            and _COVER_MIN <= late.n <= 1 << 22 and points.is_cuda
-            and points.dtype == torch.float32):
+    if plan is Strategy.RIPS_COVER:
         try:
             result = _covered_diagrams(late)
         except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
@@ -271,7 +269,7 @@ def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor
     # Even a modest suffix can supply many candidate tetrahedra. Keep the
     # sampled prefix only for unbounded higher-dimensional Čech H2. The
     # usual search below must still prove that the suffix can be skipped.
-    prefer_prefix = prefer_prefix and not kind.lune and late.d >= 4 and cutoff == math.inf
+    prefer_prefix = plan is Strategy.DENSE_CECH_H2
     if prefer_prefix:
         limit, tail, square, lengths, graph = planner.initial_graph(late, prefer_prefix=True)
     else:
