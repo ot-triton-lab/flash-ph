@@ -864,15 +864,32 @@ Any surviving centre $c$ cones the link. Match each simplex with longest
 edge $pq$ that omits $c$ to its coface obtained by adding $c$. Within this
 edge group every other downward step keeps $c$ or enters a strictly
 earlier group. Hence the matching is acyclic and respects every prefix.
-In particular, the boundary of an omitted tetrahedron $pqxy$ is the sum
-of the other four facet boundaries of $pqxyc$. Two are matched to
-triangles in the cone, and two are earlier. A decision word with root
-$c$ and count zero suffices for later queries. The edge remains in the
+For an omitted tetrahedron $pqxy$, the identity $\partial^2(pqxyc)=0$
+over $\mathbb{F}_2$ gives
+
+$$
+\partial(pqxy) = \partial(pqxc) + \partial(pqyc)
+                + \partial(pxyc) + \partial(qxyc).
+$$
+
+The matching pairs $pqxc$ with $pqx$ and $pqyc$ with $pqy$.
+Both $pxyc$ and $qxyc$ are earlier. A decision word with root $c$
+and count zero suffices for later queries. The edge remains in the
 graph. The ordinary scan also emits no chord or additional root on such
 a link. Whichever root it chooses, the initial closed star contains the
 apex, which belongs to every subsequent attachment and connects it.
 The shortcut can change roots, parent choices and intermediate columns
 while preserving all persistence intervals through H2.
+
+For $M$ marked pairs, building both labels at each directed position
+needs at most $4M$ rank lookups. If the earlier prefix at $q$ has length
+$d_q$, locating the reverse position uses $O(\log \deg(q))$ rank reads.
+Beyond the two endpoint checks, the sweeps inspect at most $d+d_q$
+packed words, with at most one exact membership lookup per word.
+Even for $d=4$, $d_q$ can reach $\deg(q)-1$. For example, if four
+common neighbours form a cycle at the start of a 30,000-entry prefix
+at $q$, a reverse sweep may visit all 118 blocks before finding the
+obstructions. This additional work can cost more than the original search.
 
 The table uses one word per directed candidate, $8M$ bytes. The precheck
 runs only above one batch of true edges when that storage is at most a

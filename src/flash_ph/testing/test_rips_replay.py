@@ -39,7 +39,7 @@ def test_parent_state_consumes_packed_words(monkeypatch):
 
 
 @cuda
-@pytest.mark.parametrize("n", [2, 3, 7, 257, 258, 259, 267])
+@pytest.mark.parametrize("n", [2, 3, 7, 256, 257, 258, 259, 267])
 def test_cone_precheck_against_rank_prefix(n):
     # Lots of equal lengths. The last inputs also straddle the two-byte
     # bin boundary and the 256-position sweep boundary.
@@ -215,6 +215,78 @@ def test_cone_empty_filtration_skips_index(monkeypatch):
 
 
 @cuda
+def test_cone_rechecks_the_same_batch_after_too_many_records(monkeypatch):
+    # The first two four-vertex components each emit one extra root. The final
+    # link has only vertex 12, a candidate on the reverse side alone.
+    order = []
+    for i in (0, 4):
+        order.extend((u, v) for u in (i, i + 1) for v in (i + 2, i + 3))
+        order.append((i, i + 1))
+    order.extend([(8, 10), (8, 11), (8, 12), (9, 12), (9, 13), (9, 14), (8, 9)])
+    g = _ordered_cone_graph(15, order)
+    # Put the two records in opposite halves of the first true-edge batch.
+    g.order = g.order.sort().values
+    monkeypatch.setattr(replay, "_BATCH", len(order))
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    expected, records = replay._scan(copy(g))
+    assert len(records) == 2 and int(expected[-1]) == 13
+    screen = replay._residual_rows
+    decisions = []
+
+    def watch(graph, rows, words, index):
+        left = screen(graph, rows, words, index)
+        if (rows[:, 0] == len(order) - 1).any():
+            decisions.append(int(words[-1]))
+        return left
+
+    # TooMany from emit forces a split. The final edge must be
+    # certified twice without duplicating either root record.
+    monkeypatch.setattr(replay, "_RECORDS", 1)
+    monkeypatch.setattr(replay, "_residual_rows", watch)
+    actual, retry = replay._scan(g)
+    assert decisions == [13, 13]
+    assert torch.equal(actual, expected)
+    assert sorted(retry.tolist()) == sorted(records.tolist())
+
+
+@cuda
+@pytest.mark.parametrize("cone", [False, True])
+def test_cone_with_a_long_reverse_prefix(cone):
+    # Four common neighbours, followed by 29996 neighbours of the hub
+    # alone. The square's obstructions are in the last reverse block.
+    n = 30_002
+    order = [(0, v) for v in (2, 3, 4, 5)]
+    order.extend((1, v) for v in (4, 2, 3, 5))
+    order.extend((1, v) for v in range(6, n))
+    if cone:
+        order.extend([(2, 4), (3, 4), (4, 5)])
+    else:
+        order.extend([(2, 3), (3, 4), (4, 5), (2, 5)])
+    e = len(order)
+    order.append((0, 1))
+
+    # Pack just these edges, without allocating a quadratic weight matrix.
+    i, j = torch.tensor(order, dtype=torch.int32, device="cuda").T.contiguous()
+    tiles = edges._pack_pairs(n, i, j)
+    keys, ranks = (i.long() * n + j).sort()
+
+    def lengths(a, b):
+        return (ranks[torch.searchsorted(keys, a.long() * n + b)] + 1).float()
+
+    x = torch.arange(n, dtype=torch.float32, device="cuda")[:, None]
+    g = rips_stream.build(tiles, x, lengths)
+    row = g.rows((g.order == e).nonzero()[:, 0])
+    assert row.tolist() == [[e, 0, 1, 4]]
+    assert int(g.near_rank[g.ptr[1] + 30_000]) == e
+    words = g.order.new_full((e + 1,), -1)
+    left = replay._residual_rows(g, row, words, replay._cone_index(g))
+    if cone:
+        assert not len(left) and int(words[e]) == 5
+    else:
+        assert torch.equal(left, row) and int(words[e]) == -1
+
+
+@cuda
 @pytest.mark.parametrize("enabled", [False, True])
 def test_release_cone_storage_before_joining_outputs(monkeypatch, enabled):
     import weakref
@@ -282,11 +354,23 @@ def test_precheck_matches_all_simplices_with_ties(monkeypatch, seed):
     x = torch.cartesian_prod(*(torch.arange(3, dtype=torch.float32) for _ in range(3)))
     x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(seed))].cuda()
     x = torch.cat((x, x[:2]))
+    screen = replay._residual_rows
+    counts = []
+
+    def observe(g, rows, words, index):
+        left = screen(g, rows, words, index)
+        counts.append(len(rows) - len(left))
+        return left
+
     monkeypatch.setattr(replay, "_BATCH", 19)
     monkeypatch.setattr(replay, "_SLOTS", 128)
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    monkeypatch.setattr(replay, "_residual_rows", observe)
     for radius in [2.0, math.nextafter(2.0, math.inf)]:
+        counts.clear()
         ref = full_complex("rips", x, radius / 2, max_dim=2)
         assert bars(rips_persistence(x, radius, 2, backend="replay")) == ref
+        assert sum(counts) > 0
 
 
 def _link_scan(size, link, trials, *, reverse=False, lookup=True):
