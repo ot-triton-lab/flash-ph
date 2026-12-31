@@ -19,7 +19,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from flash_ph.kernels.late import _ball, ball_value, least, settles, wide, widest
+from flash_ph.kernels.late import _ball, ball_value, least, neighbour_products, settles, wide, widest
 from flash_ph.kernels.tiles import append_rows, locate, lower_bound
 
 # Bounds for the absolute error of ``depth`` and ``off`` from rounded squares.
@@ -56,14 +56,7 @@ def nearby_witnesses(
         mine = (e >= begin) & (e < end)
         q = tl.load(NBR + at + lane, mine, 0)
         L = tl.load(SQUARE + e, mine, 1.0)
-        inner = tl.zeros([32, 32], tl.float32)
-        own = tl.zeros([32], tl.float32)
-        for k in range(d):
-            axis = X + k.to(tl.int64) * n
-            origin = tl.load(axis + p)
-            delta = tl.load(axis + s, on, 0.0) - origin
-            own += delta * delta
-            inner += delta[:, None] * (tl.load(axis + q, mine, 0.0) - origin)[None, :]
+        inner, _, own = neighbour_products(X, p, s, on, q, mine, n, d)
         rules, depth = settles(inner, own[:, None], L[None, :], cut, error, 1 / 3, True, False)
         # Only earlier edges count.
         rules = rules & (nearer[:, None] < e[None, :])
