@@ -859,7 +859,7 @@ limit register pressure. A failed certificate can cost extra work.
 
 For a certified search of power-of-two width $W$, let $i<W$ be the
 lane's priority. Store $i$ for a fresh vertex, $W+i$ for a failed one,
-$2W$ for a seen one and $2W+1$ for padding, followed by eight low mask
+$2W$ for a seen one and $2W+1$ for nonmembers and padding, followed by eight low mask
 bits. The smallest pending priority is unique, so a single minimum
 selects the same vertex and its centre mask. Bit $W$ of the priority
 field distinguishes failed vertices. Clearing that bit on a neighbour

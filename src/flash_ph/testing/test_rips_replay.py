@@ -148,15 +148,27 @@ def test_certified_batches_keep_all_records(monkeypatch):
 @cuda
 def test_wide_reactivation_and_new_root():
     # Lane 2016 has priority 63, before 1 and 2. It fails first, then
-    # beats 2 again as soon as 1 enters the forest. Lane 2 is isolated.
+    # beats 2 again as soon as 1 enters the forest. Without reactivation,
+    # 2 would attach to 7 first, changing the next chord. Lane 4 is isolated.
     high = 2016
-    link = [(0, j) for j in range(3, 2047) if j != high]
-    link += [(high, 1), (1, 5), (1, 6)]
+    link = [(0, j) for j in range(3, 2047) if j not in (4, high)]
+    link += [(high, 1), (high, 2), (1, 5), (1, 6), (2, 7)]
     e, stored, packed = _link_scan(2047, link, 8, width=2048)
-    parents = [[e, 3, 7], [e, high + 2, 3], [e, 4, 4]]
-    chord = [~e, 3, 8]
-    assert stored == (2, ([0, 1], [0, 3]), parents + [chord])
-    assert packed == ((3 << 17) | 3, None, [chord, [e, 4, 4]])
+    parents = [[e, 3, 7], [e, high + 2, 3], [e, 4, 9], [e, 6, 6]]
+    chords = [[~e, 3, 8], [~e, 4, high + 2]]
+    assert stored == (2, ([0, 1], [0, 4]), parents + chords)
+    assert packed == ((4 << 17) | 3, None, chords + [[e, 6, 6]])
+
+
+@cuda
+def test_last_priority_carries_a_nonempty_mask():
+    # Centre 1 covers every sampled centre, but misses lane 8. The
+    # last lane lies outside the winning star and is adjacent to 1.
+    link = [(0, j) for j in range(1, 2047)]
+    link += [(1, j) for j in range(2, 2048) if j != 8]
+    e, stored, packed = _link_scan(2048, link, 8, width=2048)
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 2049, 3]])
+    assert packed == ((1 << 17) | 3, None, [])
 
 
 def test_replay_requires_cuda():
