@@ -570,6 +570,20 @@ For points in general position and up to dimension three, this leaves edges, acu
 tetrahedra around their centre, whose balls have no point inside. With ties, right triangles and
 flat tetrahedra can remain as well.
 
+**First limit for unbounded higher-dimensional Čech H2.** When the
+sampled estimate exceeds half the available pairs, the usual planner can
+round up to a full graph. With four or more active coordinates, if the
+estimate is still below the total and the graph fits the existing pair
+budget, try the sampled prefix instead. This can avoid enumerating many
+tetrahedra on long edges. Edges exactly at the limit stay in the tail.
+
+The estimate only sets the first search limit. The search still keeps the
+critical edges outside the graph. An open H2 class requires another graph.
+Otherwise the usual suffix search must rule out later critical triangles,
+including ones whose longest edge is already in the graph. If it cannot,
+the planner raises the limit as before. A failed attempt can therefore do
+more work than a full graph alone.
+
 **A single graph for unbounded three-dimensional Čech.** For H1 and H2,
 `_cech_cover.py` can bound all changes by bounding empty support balls.
 The pairing above works even if several faces have the same ball. Within

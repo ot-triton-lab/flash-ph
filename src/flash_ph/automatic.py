@@ -107,7 +107,9 @@ def _cech_prefix(late: Late, max_dim: int):
     return result
 
 
-def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False) -> list[Tensor]:
+def diagrams(
+    kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False, prefer_prefix=False,
+) -> list[Tensor]:
     """Sorted diagrams, keeping only bars of positive length above H0.
 
     ``cutoff`` is the square of a length.
@@ -157,7 +159,9 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=Fa
         elif max_dim == 2:
             from flash_ph.h2 import h0_h1_h2
 
-            merges, *found = h0_h1_h2(late)
+            # Keep the caller's intent even when a large finite cutoff
+            # was promoted to infinity or overflowed on squaring.
+            merges, *found = h0_h1_h2(late, prefer_prefix=prefer_prefix)
         elif max_dim:
             merges, *found = h0_h1(late)
         else:

@@ -245,7 +245,7 @@ def _covered_diagrams(late: Late):
     return result
 
 
-def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
+def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 and H2 bars.
 
     Beside the rules for ``h1.py``, ``late.kind`` has a search ``tetrahedra``.
@@ -268,13 +268,29 @@ def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
         else:
             if result is not None:
                 return result
-    limit, tail, square, lengths, graph = planner.initial_graph(late)
+    # Even a modest suffix can supply many candidate tetrahedra. Keep the
+    # sampled prefix only for unbounded higher-dimensional Čech H2. The
+    # usual search below must still prove that the suffix can be skipped.
+    prefer_prefix = prefer_prefix and not kind.lune and late.d >= 4 and cutoff == math.inf
+    if prefer_prefix:
+        limit, tail, square, lengths, graph = planner.initial_graph(late, prefer_prefix=True)
+    else:
+        limit, tail, square, lengths, graph = planner.initial_graph(late)
     while True:
         graph = graph or planner.build_h2_graph(kind, points, limit)
         result = _reduce(graph, limit, late, tail, kind.value(square))
         alive = result[2][result[2][:, 1].isinf(), 0]
-        if limit == cutoff or not len(alive) and _settled(late, graph, limit):
+        if limit == cutoff:
             return result
+        if not len(alive):
+            try:
+                if _settled(late, graph, limit):
+                    return result
+            except torch.cuda.OutOfMemoryError:
+                # The optional suffix proof holds the prefix in memory.
+                # Treat an allocation failure as an inconclusive proof.
+                if not prefer_prefix or late.n * (late.n - 1) // 2 > planner.LARGE_PAIRS:
+                    raise
         # Budget the next graph after releasing the previous adjacency.
         edge_count = len(graph.length)
         graph = None
