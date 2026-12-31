@@ -42,6 +42,86 @@ def test_scale_and_cutoff():
     torch.testing.assert_close(h0, rips_persistence(x, 2 * r, max_dim=0)[0] / 2)
 
 
+@pytest.mark.parametrize("tables", [True, False])
+@pytest.mark.parametrize("marked", ["complete", "extra", "partial", "tied", "one_missing"])
+def test_lens_positions_match_lookup(monkeypatch, tables, marked):
+    """Marked pairs beyond the limit still occupy slots in the vertex lists."""
+    from flash_ph import graph
+
+    if not tables:
+        monkeypatch.setattr(graph, "_TABLE_BLOCKS", 0)
+    x = cloud("uniform", 65, 5, 3)
+    if marked == "tied":
+        index = torch.arange(65, device="cuda")
+        x = torch.stack((index // 10, index % 10), 1).float()
+    limit = .65 if marked in ("extra", "partial") else INF
+    if marked == "one_missing":
+        length = planner.build_graph(Cech, x, INF).length
+        limit = float(length[-2:].mean())
+    if marked == "extra":
+        tiles = planner.tiles(x, INF)
+        g = graph.build(tiles, x, lambda i, j: pair_squares(x, i, j, limit))
+        assert len(g.length) < len(g.order)
+    else:
+        g = planner.build_graph(Cech, x, limit)
+    full = marked not in ("partial", "one_missing")
+    if marked == "one_missing":
+        assert len(g.order) == len(x) * (len(x) - 1) // 2 - 1
+    assert (len(g.order) == len(x) * (len(x) - 1) // 2) == full
+    assert bool(len(g.table)) == tables
+    # Force second-pass work independently of whether the coordinates lie on a sphere.
+    monkeypatch.setattr(cech, "_CENTRAL", 1)
+    monkeypatch.setattr(cech, "_MOST", 0)
+    launch = cech.kernels.lens
+    observed = set()
+
+    class Generic:
+        def __getitem__(self, grid):
+            def invoke(*args, **kwargs):
+                assert kwargs["FULL_ROWS"] == full
+                observed.add(kwargs["EXACT"])
+                kwargs["FULL_ROWS"] = False
+                return launch[grid](*args, **kwargs)
+            return invoke
+
+    actual = Cech.search(g, limit, len(g.length))
+    monkeypatch.setattr(cech.kernels, "lens", Generic())
+    expected = Cech.search(g, limit, len(g.length))
+    assert observed == {False, True}
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_lens_on_tied_squares_at_two_scales(monkeypatch):
+    """Keep the same two loops when all cross-component marks fail the cutoff."""
+    from flash_ph import graph, h1
+
+    side = 2. ** 48
+    small = torch.tensor(SQUARE, dtype=torch.float32, device="cuda")
+    x = torch.cat((small, (small + 4) * side))
+    limit = 3 * side ** 2
+    # Force every edge through the lens search, once per scale band.
+    monkeypatch.setattr(cech, "MAX_AXES", 0)
+    settle, bands = cech._settle, []
+
+    def observed(g, faces, begin, end, cutoff):
+        bands.append((begin, end))
+        return settle(g, faces, begin, end, cutoff)
+
+    monkeypatch.setattr(cech, "_settle", observed)
+    for marked, count in [(limit, 12), (INF, 28)]:
+        bands.clear()
+        tiles = planner.tiles(x, marked)
+        g = graph.build(tiles, x, lambda i, j: pair_squares(x, i, j, limit))
+        assert len(g.order) == count and len(g.length) == 12
+        search = Cech.search(g, limit, len(g.length) + 1)
+        assert bands == [(6, 12), (0, 6)]
+        pairs = h1.pair_edges(g, g.order.new_empty((0, 2)), g.length[:0], search)
+        bars = h1.intervals(pairs.birth, pairs.killer, pairs.value)
+        # Internal filtration values are squared diameters.
+        assert bars[bars[:, 0] < bars[:, 1]].tolist() == [[1., 2.], [side ** 2, 2 * side ** 2]]
+
+
 def test_rejects_invalid_arguments():
     x = torch.rand(4, 2)
     for kwargs in ({"max_radius": -1}, {"max_radius": math.nan}, {"max_dim": 3}):
