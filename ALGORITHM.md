@@ -834,6 +834,72 @@ Each extra root is looked up by edge rank and opposite vertex to recover its
 original triangle number. Only after this step does a positive count
 publish the reconstructed range to subsequent kernels on the same stream.
 
+**A cone before the search.** For an edge $pq$ of rank $e$ orient the
+shorter earlier list at $p$. If $q$ is at position $d$, the link vertices
+are exactly positions $j<d$ whose vertex $v_j$ also has $qv_j$ of rank
+below $e$. Consider the first two neighbours $c_a=v_a$ as possible
+centres. Reuse one table over all edges oriented at $p$. At position $j$
+it stores a monotone label of the rank of $c_av_j$ for each anchor.
+With $u=\max(1,\lceil E/32767\rceil)$ use the rank divided by $u$ rounded
+down and capped at 32767. A diagonal entry has label zero. Rejected
+pairs and missing edges never compare strictly earlier than a true edge.
+
+Keep an anchor only if $a<d$ and its label at $d$ is strictly below
+$\lfloor e/u\rfloor$. Thus both edges to that centre are earlier than
+$pq$. Inspect the prefix in blocks. At $j$, form the set of remaining
+anchors whose label there could fail the test, including equal labels.
+One exact test of $qv_j$ suffices for all of them. If it is earlier, drop
+those anchors. An unresolved tie can reject a valid choice.
+
+If neither anchor survives and $d>0$, try the same test from $q$ using
+its own first two neighbours. The rank $e$ occurs exactly once in the
+incident list of $q$. By the orientation rule its position is at least
+$d$. Binary search the suffix starting there and check the rank and
+opposite vertex before using that slot. The two tests share the same
+table. Keep the earliest surviving anchor on the first successful side.
+An empty shorter prefix gives an empty link. All unresolved rows proceed
+to the ordinary scan.
+
+Any surviving centre $c$ cones the link. Match each simplex with longest
+edge $pq$ that omits $c$ to its coface obtained by adding $c$. Within this
+edge group every other downward step keeps $c$ or enters a strictly
+earlier group. Hence the matching is acyclic and respects every prefix.
+For an omitted tetrahedron $pqxy$, the identity $\partial^2(pqxyc)=0$
+over $\mathbb{F}_2$ gives
+
+$$
+\partial(pqxy) = \partial(pqxc) + \partial(pqyc)
+                + \partial(pxyc) + \partial(qxyc).
+$$
+
+The matching pairs $pqxc$ with $pqx$ and $pqyc$ with $pqy$.
+Both $pxyc$ and $qxyc$ are earlier. A decision word with root $c$
+and count zero suffices for later queries. The edge remains in the
+graph. The ordinary scan also emits no chord or additional root on such
+a link. Whichever root it chooses, the initial closed star contains the
+apex, which belongs to every subsequent attachment and connects it.
+The shortcut can change roots, parent choices and intermediate columns
+while preserving all persistence intervals through H2.
+
+For $M$ marked pairs, building both labels at each directed position
+needs at most $4M$ rank lookups. If the earlier prefix at $q$ has length
+$d_q$, locating the reverse position uses $O(\log \deg(q))$ rank reads.
+Beyond the two endpoint checks, the sweeps inspect at most $d+d_q$
+packed words, with at most one exact membership lookup per word.
+Even for $d=4$, $d_q$ can reach $\deg(q)-1$. For example, if four
+common neighbours form a cycle at the start of a 30,000-entry prefix
+at $q$, a reverse sweep may visit all 118 blocks before finding the
+obstructions. This additional work can cost more than the original search.
+
+The table uses one word per directed candidate, $8M$ bytes. The precheck
+runs only above one batch of true edges when that storage is at most a
+quarter of driver-free device memory. Masks, compaction and the residual
+queue also use space. If PyTorch cannot allocate storage when building
+or using the table, the graph is still intact and the scan retries
+without the table. The table and the temporary edge order and neighbour
+ranks are released before joining the output parts. The index need not
+pay off if few large links have cones.
+
 The scan can also reuse tests made while trying the roots. Let $T$ be the
 tested centres, including the winner $r$, and let $N[v]$ denote the closed
 neighbourhood using ranks below the current edge. Each lane first records

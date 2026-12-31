@@ -40,7 +40,52 @@ def _check_layout(n: int, count: int, degree: int) -> None:
         raise MemoryError("Rips H2 replay needs graph degree below 32768")
 
 
+def _cone_budget(g: CompactGraph) -> bool:
+    """Keep this scan-only acceleration out of small and tight solves."""
+    if len(g.length) <= _BATCH:
+        return False
+    free, _ = torch.cuda.mem_get_info(g.order.device)
+    return g.near.nbytes <= free // 4
+
+
+def _cone_index(g: CompactGraph):
+    """Two anchors at the start of each incident list. One word per directed pair."""
+    from flash_ph.kernels import cones
+    unit = max(1, triton.cdiv(len(g.length), (1 << 15) - 1))
+    codes = torch.empty_like(g.near, dtype=torch.int32)
+    if len(codes):
+        cones.make_codes[(g.n,)](
+            g.ptr, g.near, g.table, g.sides, g.rank, triton.cdiv(g.n, 32), codes, unit,
+            K=2, BITS=15, BLOCK=256, num_warps=4)
+    return codes, unit
+
+
+def _residual_rows(g, rows, words, index):
+    from flash_ph.kernels import cones
+    if not len(rows):
+        return rows
+    codes, unit = index
+    keep = g.order.new_empty(len(rows), dtype=torch.bool)
+    cones.screen[(len(rows),)](
+        rows, g.near, g.table, g.sides, g.ptr, g.rank, triton.cdiv(g.n, 32),
+        codes, unit, g.near_rank, words, keep, K=2, BITS=15, BLOCK=256, num_warps=4)
+    return rows[keep]
+
+
 def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
+    result = None
+    if _cone_budget(g):
+        try:
+            result = _scan_ranges(g, _cone_index(g))
+        except torch.cuda.OutOfMemoryError:
+            # The graph is still intact. Leave the failed frame before retrying.
+            pass
+    words, parts = _scan_ranges(g, None) if result is None else result
+    g.order = g.near_rank = words.new_empty(0)
+    return words, torch.cat(parts) if parts else words.new_empty((0, 3))
+
+
+def _scan_ranges(g: CompactGraph, index) -> tuple[Tensor, list[Tensor]]:
     """Save rank-indexed decision words and the unpaired roots and chords."""
     words = g.order.new_empty(len(g.length))
     parts = []
@@ -49,6 +94,13 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
         end = min(len(g.order), begin + batch)
         ranks = g.order[begin:end]
         rows = g.rows((ranks < len(words)).nonzero()[:, 0] + begin)
+        capacity = min(_RECORDS, max(1 << 14, len(rows) // 32))
+        if index is not None:
+            rows = _residual_rows(g, rows, words, index)
+            if not len(rows):
+                begin = end
+                batch = min(2 * batch, _BATCH)
+                continue
         launches = list(g.by_width(rows))
 
         def launch(*out):
@@ -63,7 +115,6 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
                     CERTIFY=certify, **options)
 
         try:
-            capacity = min(_RECORDS, max(1 << 14, len(rows) // 32))
             records = emit(launch, 3, words.device, capacity, most=_RECORDS)
         except TooMany:
             if end - begin == 1:
@@ -75,8 +126,7 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
         del records, rows, launches
         begin = end
         batch = min(2 * batch, _BATCH)
-    g.order = g.near_rank = words.new_empty(0)
-    return words, torch.cat(parts) if parts else words.new_empty((0, 3))
+    return words, parts
 
 
 def _witnesses(g: CompactGraph, words: Tensor) -> Tensor:
