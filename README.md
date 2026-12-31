@@ -71,7 +71,9 @@ diagrams = rips_persistence(pts, thresh, max_dim=2, backend="replay")
 ```
 
 Replay retains the ordered graph and reconstructs parents from each
-link's first root as needed. It uses a 192 MiB cache and a 64 MiB index.
+link's first root as needed. The parent cache holds up to 80 MiB with
+at most 2^22 additional roots, or 128 MiB with more roots. Each range
+uses a logical start position so the cache needs no per-row owner list.
 This bounds only the cached parents. The graph, critical cells, projection
 and final reduction need additional space. Replay may be slower and can
 use more memory when a stored forest is small. It runs on the input GPU

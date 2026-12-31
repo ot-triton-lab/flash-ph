@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
@@ -35,6 +35,124 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(root, roots)
     assert not state[:, 0].any()
     assert torch.equal(state[:, 1], -counts)
+
+
+@cuda
+@pytest.mark.parametrize("wide", [False, True])
+def test_wrapped_range_and_stamp_rebase(monkeypatch, wide):
+    # Each component has one long edge and k mutually nonadjacent
+    # common neighbours. Its range consists of k-1 numbered roots.
+    def component(k):
+        eye = torch.eye(5, device="cuda")
+        return torch.cat((0.625 * eye[:1], -0.625 * eye[:1], eye[1:k + 1]))
+
+    x = torch.cat([component(k) + i * 4 for i, k in enumerate((2, 4, 2))])
+    limit = edges.squared(1.3)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, extra = replay._scan(g)
+    root, state = replay._parent_state(words)
+    assert len(extra) == 5 and (extra[:, 0] >= 0).all()
+    keys = ((extra[:, 0].long() << 32) | extra[:, 1]).sort().values
+    edges_by_key = keys >> 32
+    labels = ~torch.arange(5, dtype=torch.int32, device=x.device)
+    if wide:
+        monkeypatch.setattr(rips_stream, "_NARROW_ROOTS", 4)
+        labels -= (1 << 31) - 1 - len(labels)
+    else:
+        labels -= (1 << 22) - 5
+    links = replay._Links(g, root, state, keys, labels, root[:0])
+    cache = replay._Cache(links, 4)
+    assert cache.tree.high.element_size() == (4 if wide else 1)
+    queries = (edges_by_key << 17) | (keys & replay._VERTEX_MASK)
+    singles = (state[edges_by_key, 1] == -1).nonzero()[:, 0]
+    triple = (state[edges_by_key, 1] == -3).nonzero()[:, 0]
+    assert len(singles) == 2 and len(triple) == 3
+
+    def check(i):
+        assert torch.equal(cache.resolve(queries[i]), labels[i])
+
+    check(singles)
+    check(triple)
+    assert cache.head == 5
+    check(singles[1:])
+    check(triple)
+    assert cache.head == 5
+    # Move the logical clock close to the int32 limit without changing
+    # physical positions or relative ages. The next fills must rebase.
+    shift = ((2**31 - 1 - cache.head) // 4) * 4
+    state[state[:, 0] > 0, 0] += shift
+    cache.head += shift
+    check(singles[:1])
+    check(singles[1:])
+    assert cache.head == 2**31 - 1
+    check(triple)
+    assert cache.head == 10
+    check(triple)
+    check(singles[1:])
+    assert cache.head == 10
+    cache.clear()
+    assert not state[:, 0].any() and cache.head == 0
+    check(singles)
+    # An allocation error after assigning stamps must not make them
+    # visible when some other fill advances the head past them.
+    def fail(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("prepare")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "stack", fail)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="prepare"):
+            check(triple)
+    assert not state[:, 0].any() and cache.head == 0
+    check(singles)
+    check(triple)
+    for invalid in (-1, 2**63 - 1):
+        cache.clear()
+        check(singles)
+        saved = keys.clone()
+        keys.fill_(invalid)
+        with pytest.raises(RuntimeError, match="Unnumbered root"):
+            cache.resolve(queries[triple])
+        assert not state[:, 0].any() and cache.head == 0
+        keys.copy_(saved)
+        check(triple)
+
+
+@cuda
+def test_packed_replay_uses_high_vertex_bits():
+    # The active link is the path 2--3--4 with first root 2. Move this
+    # five-vertex tile past 2**16 without building any pairs in the gap.
+    g = graph.RankLookup()
+    offset = 1 << 16
+    g.points = torch.zeros((offset + 5, 1), device="cuda")
+    ids = torch.arange(5, dtype=torch.int32, device="cuda") + offset
+    g.degree = 4
+    blocks = offset // 32 + 1
+    g.table = ids.new_full((blocks * blocks,), -1)
+    g.table[-1] = 0
+    pairs = [(0, 2), (1, 2), (0, 3), (1, 3), (0, 4), (1, 4), (2, 3), (3, 4), (0, 1)]
+    g.endpoints = ids.new_tensor(pairs) + offset
+    ranks, sides = [], []
+    for i in range(32):
+        side = len(ranks) << 32
+        for j in range(5):
+            edge = tuple(sorted((i, j)))
+            if edge in pairs:
+                side |= 1 << j
+                ranks.append(pairs.index(edge))
+        sides.append(side)
+    g.rank, g.sides = ids.new_tensor(ranks), ids.new_tensor(sides, dtype=torch.int64)
+    g.ptr, g.vertex = ids.new_zeros(offset + 6), ids[:0]
+    g.near = ids[2:]
+    g.choice = ids.new_full((9,), 6, dtype=torch.int16)
+    root, state = ids.new_full((9,), -1), ids.new_zeros((9, 2))
+    root[8], state[8, 1] = offset + 2, -1
+    links = replay._Links(g, root, state, ids[:0].long(), ids[:0], ids[:0])
+    cache = replay._Cache(links, 1)
+    key = (8 << 17) | ids[-1:].long()
+    assert torch.equal(cache.resolve(key), ids[3:4])
+    assert cache.tree.high.item() == 3
+    assert torch.equal(cache.resolve(key), ids[3:4]) and cache.head == 1
 
 
 def test_replay_requires_cuda():
@@ -166,7 +284,15 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     vertex = (low & 65535) | ((high & 1) << 16)
     upper = high >> 1
     parent = ((low >> 16) & 65535) | ((upper - ((upper & 64) << 1)) << 16)
-    assert torch.equal(cache.resolve((edge << 17) | vertex), parent)
+    queries = (edge << 17) | vertex
+    assert torch.equal(cache.resolve(queries), parent)
+    # Revisit every exception without clearing. Even with a full cache at
+    # entry, the shuffled pass must wrap more than once.
+    assert len(queries) > 3 * capacity
+    rng = torch.Generator(device=x.device).manual_seed(42)
+    shuffled = torch.randperm(len(queries), generator=rng, device=x.device)
+    for batch in shuffled.split(7):
+        assert torch.equal(cache.resolve(queries[batch]), parent[batch])
     cache.clear()
     assert torch.equal(-state[:, 1], z.start[:, 1])
     assert not state[:, 0].any()
