@@ -5,6 +5,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flash_ph._limits import H2_VERTEX_BITS, H2_VERTEX_MASK
+
+_VERTEX_BITS = tl.constexpr(H2_VERTEX_BITS)
+_VERTEX_MASK = tl.constexpr(H2_VERTEX_MASK)
+
 
 @triton.jit
 def _apparent_tets(
@@ -18,8 +23,8 @@ def _apparent_tets(
     column = tl.load(IDS + idx, valid, 0)
     changed = valid & (tl.load(LAST + column, valid, -1) != row)
     tl.store(LAST + column, row, valid)
-    e = (row >> 16).to(tl.int32)
-    w = (row & 65535).to(tl.int32)
+    e = (row >> _VERTEX_BITS).to(tl.int32)
+    w = (row & _VERTEX_MASK).to(tl.int32)
     a = tl.load(ROOT + e, changed, -1)
     limit = tl.load(LIMIT + e, changed, 0)
     # In a star, or before its first exception, the root is the witness.
@@ -51,7 +56,7 @@ def _apparent_tets(
         j += (live & ((y < high) | same)).to(tl.int32)
         k += (live & ((z < high) | same)).to(tl.int32)
         live = live & (i < end_i) & (j < end_j) & (k < end_k)
-    tl.store(OUT + idx, (row << 16) | answer.to(tl.int64), valid)
+    tl.store(OUT + idx, (row << _VERTEX_BITS) | answer.to(tl.int64), valid)
 
 
 def apparent_tets(filt, first, limit, last, ids, low):

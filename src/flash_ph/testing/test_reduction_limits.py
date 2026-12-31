@@ -58,12 +58,13 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
             assert result.base.size <= len(order)
 
 
-def test_filtration_table_can_only_be_omitted_for_all_pairs():
+@pytest.mark.parametrize("max_face", [0, -1], ids=["apparent", "residual"])
+def test_filtration_table_can_only_be_omitted_for_all_pairs(max_face):
     n = 1
     args = (
         np.arange(n, dtype=np.int32), np.array([0, 1], dtype=np.int32),
         np.array([1], dtype=np.int32), np.zeros(n, dtype=bool),
-        None, np.array([-1, 0], dtype=np.int32),
+        None, np.array([-1, max_face], dtype=np.int32),
         np.full(64, -1, dtype=np.int64), np.full(64, -1, dtype=np.int64), 64,
         np.empty(n, dtype=np.int32), np.empty(n, dtype=np.int64),
         np.empty(n, dtype=np.int32), 0, 0, np.arange(n, dtype=np.intp),

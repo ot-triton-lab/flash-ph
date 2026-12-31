@@ -271,8 +271,9 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
     on the triangle count, so host memory is the only bound.
     """
     E, device = filt.edge_i.numel(), filt.edge_i.device
-    triangles, _, tri_sort_perm = _ranked_triangles(
+    triangles, max_rank, tri_sort_perm = _ranked_triangles(
         filt, max_triangles=torch.iinfo(torch.int64).max)
+    del max_rank
     T = tri_sort_perm.numel()
     forest = torch.zeros(E, dtype=torch.bool, device=device)
     forest[mst_idx] = True
