@@ -11,10 +11,15 @@ from flash_ph.kernels.late import least
 
 
 @triton.jit
-def _priority(lane, first, second, WIDTH: tl.constexpr):
+def _lane_priority(lane, WIDTH: tl.constexpr):
     # Visit every 32nd point first. Consecutive points in spatial order
     # often reach almost the same neighbours.
-    priority = (lane % 32) * (WIDTH // 32) + lane // 32
+    return (lane % 32) * (WIDTH // 32) + lane // 32
+
+
+@triton.jit
+def _priority(lane, first, second, WIDTH: tl.constexpr):
+    priority = _lane_priority(lane, WIDTH)
     return tl.where(first, priority, tl.where(second, WIDTH + priority, 2 * WIDTH))
 
 
@@ -139,18 +144,19 @@ def _insert(lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR, 
 
 
 @triton.jit
-def _certified_insert(lane, start, v, seen, todo, tried, hits, NEAR, TABLE, SIDES,
+def _certified_insert(lane, start, v, state, NEAR, TABLE, SIDES,
                       PTR, NBR, RANK, blocks, steps, e, WIDTH: tl.constexpr,
                       LOOKUP: tl.constexpr, STORE: tl.constexpr):
     """Test a connected attachment before resolving all its incident edges."""
-    # Priorities of live lanes are distinct. Carry the selected mask
-    # through the same reduction without changing the choice of vertex.
-    key = _priority(lane, todo & ~tried, todo, WIDTH)
-    choice = tl.min((key << 8) | hits, 0)
+    # Each pending priority is unique. Its centre mask occupies the low
+    # eight bits and cannot affect which vertex wins the reduction.
+    choice = tl.min(state, 0)
+    seen = (state >> 8) == 2 * WIDTH
+    tried = (state & (WIDTH << 8)) != 0
     i, fresh = _selected(choice >> 8, WIDTH)
     x = tl.load(NEAR + start + i)
     centres = choice & 255
-    covered = (centres & hits) != 0
+    covered = (centres & state) != 0
 
     # Each centre of x is already seen and adjacent to x. All covered
     # neighbours of x lie in that one component of the attachment.
@@ -161,7 +167,11 @@ def _certified_insert(lane, start, v, seen, todo, tried, hits, NEAR, TABLE, SIDE
     first = tl.min(tl.where(rest, lane, WIDTH), 0)
     attached = (first < WIDTH) | (centres != 0)
     add = attached | ~fresh
-    tried = tl.where(add, tried & ~joined, tried | (lane == i))
+    # Adding x reactivates failed neighbours. Only a fresh lane can
+    # fail, so marking it tried preserves its original priority.
+    reset = tl.where(add & joined, state & ~(WIDTH << 8), state)
+    replacement = tl.where(add, (2 * WIDTH << 8) | centres, choice | (WIDTH << 8))
+    state = tl.where(lane == i, replacement, reset)
 
     # Resolve covered neighbours only to store a parent or if the
     # attachment might have another component. Otherwise ordinary
@@ -180,7 +190,7 @@ def _certified_insert(lane, start, v, seen, todo, tried, hits, NEAR, TABLE, SIDE
         front = tl.where(low < first, known, front)
         first = tl.minimum(low, first)
         rest = rest | known
-    return i, x, tried, rest, front, first, attached, add
+    return x, state, rest, front, first, attached, add
 
 
 @triton.jit
@@ -207,20 +217,29 @@ def link_forest(
     if START is None:
         word = (count.to(tl.uint32) << 17) | (root + 1).to(tl.uint32)
         tl.store(ROOT + e, word.to(tl.int32, bitcast=True))
-    seen = member & ~todo
     if count > 0:
         if START is not None:
             slot = tl.atomic_add(COUNT, count.to(tl.int64))
             tl.store(START + 2 * e, slot)
             tl.store(START + 2 * e + 1, count)
-        tried = tl.zeros([WIDTH], tl.int1)
+        if CERTIFY:
+            # Fresh lanes have priority below WIDTH. A failed lane sets
+            # the WIDTH bit. Both sentinels sort after all pending lanes
+            # and keep that bit clear.
+            priority = _lane_priority(lane, WIDTH)
+            code = tl.where(todo, priority, tl.where(member, 2 * WIDTH, 2 * WIDTH + 1))
+            state = (code << 8) | hits
+        else:
+            seen = member & ~todo
+            tried = tl.zeros([WIDTH], tl.int1)
         left = count
         while left > 0:
             if CERTIFY:
-                i, x, tried, rest, front, at, attached, add = _certified_insert(
-                    lane, start, v, seen, todo, tried, hits, NEAR, TABLE, SIDES, PTR,
+                x, state, rest, front, at, attached, add = _certified_insert(
+                    lane, start, v, state, NEAR, TABLE, SIDES, PTR,
                     NBR, RANK, blocks, steps, e, WIDTH, LOOKUP, START is not None)
-                parent = tl.load(NEAR + start + at, at < WIDTH, x)
+                if START is not None:
+                    parent = tl.load(NEAR + start + at, at < WIDTH, x)
             else:
                 i, x, tried, rest, at, add, parent = _insert(
                     lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR,
@@ -230,10 +249,20 @@ def link_forest(
             # One edge per component of the attachment. Along a path each
             # omitted edge is a sum of the retained edge and older edges,
             # modulo the boundaries of triangles on x.
-            rest = rest & ~front
-            live = tl.max(rest.to(tl.int32), 0) > 0
-            while live:
-                j, reached = _pick(lane, front, rest, WIDTH)
+            if CERTIFY:
+                # Frontier priorities are below WIDTH. Only the unreached
+                # part of the attachment has the WIDTH bit set.
+                queue = _priority(lane, front, rest, WIDTH)
+            else:
+                rest = rest & ~front
+                live = tl.max(rest.to(tl.int32), 0) > 0
+            while (tl.max(queue & WIDTH, 0) != 0 if CERTIFY else live):
+                if CERTIFY:
+                    j, reached = _selected(tl.min(queue, 0), WIDTH)
+                    pending = (queue & WIDTH) != 0
+                else:
+                    j, reached = _pick(lane, front, rest, WIDTH)
+                    pending = rest
                 y = tl.load(NEAR + start + j)
                 if ~reached:
                     chord = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
@@ -241,10 +270,13 @@ def link_forest(
                         tl.store(OUT + 3 * chord, ~e)
                         tl.store(OUT + 3 * chord + 1, x)
                         tl.store(OUT + 3 * chord + 2, y)
-                near = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, v, rest, LOOKUP) < e
-                front = (front | (rest & near)) & (lane != j)
-                rest = rest & ~front & (lane != j)
-                live = tl.max(rest.to(tl.int32), 0) > 0
+                near = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, v, pending, LOOKUP) < e
+                if CERTIFY:
+                    queue = tl.where(lane == j, 2 * WIDTH, tl.where(near, queue & ~WIDTH, queue))
+                else:
+                    front = (front | (rest & near)) & (lane != j)
+                    rest = rest & ~front & (lane != j)
+                    live = tl.max(rest.to(tl.int32), 0) > 0
             if START is None:
                 if add & ~attached:
                     item = tl.atomic_add(COUNT, tl.full([], 1, tl.int64))
@@ -259,8 +291,9 @@ def link_forest(
                     tl.store(OUT + 3 * slot + 2, parent)
                 slot += add.to(tl.int64)
             left -= add.to(tl.int32)
-            seen = seen | ((lane == i) & add)
-            todo = todo & ~seen
+            if not CERTIFY:
+                seen = seen | ((lane == i) & add)
+                todo = todo & ~seen
 
 
 @triton.jit
