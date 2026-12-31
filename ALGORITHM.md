@@ -876,6 +876,25 @@ separate constraints. The cache bound alone gives no guarantee of success.
 
 ### CPU Memory
 
+For H2, giotto-ph 0.2.4 can overflow its signed 64-bit simplex index
+when $n$ exceeds 121,977, even on a graph without triangles. Above this
+limit, after dropping isolated vertices, CPU diagrams use the vertex-biconnected
+blocks of the final graph. An iterative depth-first search partitions the
+edges. Bridges do not enter any cycle. Each simple cycle and each simplex
+of dimension at least two lies in a single block. Thus at every earlier
+filtration value the cycle spaces and boundary spaces in positive dimensions
+split over those same blocks, compatibly with inclusion. H0 uses the original
+global forest.
+
+Blocks are packed whole, copying articulation vertices to keep different
+blocks disjoint. Each batch fits the backend limit. A single oversized cycle
+contributes one essential H1 bar born at its last edge. For other oversized
+blocks, orient the edges by degree and break ties by vertex index. A triangle
+exists exactly when a vertex has two forward neighbours joined by an edge.
+If there is none, every prefix is a graph. Each edge rejected by Kruskal
+starts an essential H1 class and H2 stays empty. Oversized blocks containing
+triangles still raise an explicit overflow error.
+
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 Automatic diagrams hold what the GPU leaves of the matrices of births and
 needed triangles or chords, and their reduced rows. The streamed Rips H2 path
