@@ -125,10 +125,12 @@ class InitialGraph(NamedTuple):
     graph: Graph | None
 
 
-def initial_graph(late: Late) -> InitialGraph:
+def initial_graph(late: Late, *, prefer_prefix: bool = False) -> InitialGraph:
     """Limit of the first graph, all critical pairs from there on, and their squares.
 
     Also returns the sample of lengths, and the graph if there is one with this limit.
+    With ``prefer_prefix`` keep a sampled limit even for a majority of the pairs.
+    This changes only where the first search ends. All later critical pairs are kept.
     """
     n, cutoff = late.n, late.cutoff
     none = torch.empty((0, 2), dtype=torch.int32, device=late.points.device)
@@ -166,10 +168,15 @@ def initial_graph(late: Late) -> InitialGraph:
     count = edges_past(1) if edges_past(1) <= 4 * edges_past(few) else edges_past(few)
     if 2 * count > every:
         # If a graph of all is too large, more has to be done without lists.
-        if every <= LARGE_PAIRS:
+        if every > LARGE_PAIRS:
+            count = _PART * n
+        elif not prefer_prefix or count >= every:
             return whole
-        count = _PART * n
-    limit = max(start, lengths.quantile(min(count, LARGE_PAIRS // 2)))
+    # Cap only oversized graphs. On a graph that fits, clipping a dense
+    # prefix could put the last critical edge back outside the graph.
+    if every > LARGE_PAIRS:
+        count = min(count, LARGE_PAIRS // 2)
+    limit = max(start, lengths.quantile(count))
     # The first graph will do if this one would have few more edges.
     if lengths.count(limit) < 1.25 * lengths.count(start):
         limit = start

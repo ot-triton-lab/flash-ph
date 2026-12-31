@@ -235,7 +235,7 @@ def cech_persistence(
     # Repeated points meet at radius 0, also if this square underflows.
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
     with torch.cuda.device(points.device):
-        return diagrams(Cech, points, cutoff, max_dim)
+        return diagrams(Cech, points, cutoff, max_dim, prefer_prefix=radius == float("inf"))
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:
