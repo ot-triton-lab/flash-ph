@@ -172,3 +172,168 @@ def test_coordinate_probe_matches_full_lookup(monkeypatch, kind, power, lookup):
     assert (widths < 0).any() and (widths >= 0).any()
     for before, after in zip((widths, witnesses, faces), probe(True)):
         assert torch.equal(before, after)
+
+
+def _two_witness_cloud():
+    return torch.tensor([
+        [-.5, 0, 0, 0], [.5, 0, 0, 0], [0, .45, .1, 0],
+        [0, -.45, .1, 0], [0, 0, -.71, 1 / 256], [0, 0, -.8, 0],
+    ], device="cuda", dtype=torch.float32)
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize("near_midpoint", [False, True])
+def test_two_witness_base_and_rounding_veto(monkeypatch, lookup, near_midpoint):
+    """Remove the first base if safe. It still witnesses the surviving base."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
+    x = _two_witness_cloud()
+    if near_midpoint:
+        # The face and its outward error bound straddle a float32 radius midpoint.
+        x[4] = x.new_tensor([0, 0, -.7100107073783875, .0003343024873174727])
+    if not lookup:
+        monkeypatch.setattr(graph, "_TABLE_BLOCKS", 0)
+    g = planner.build_graph(Cech, x, INF)
+    E = len(g.length)
+    ends = g.ends(slice(E))
+    owner = int(((ends[:, 0] == 0) & (ends[:, 1] == 1)).nonzero()[0, 0])
+    with monkeypatch.context() as m:
+        m.setattr(cech_h2, "_witnesses", lambda *args: 0)
+        old = cech_h2.search(g, ends, INF, E + 1)
+    monkeypatch.setattr(cech_h2, "_MEMBERS", 1)
+    new = cech_h2.search(g, ends, INF, E + 1)
+    _by_owner(new)
+    before = old.tree[old.tree[:, 0] == owner, 1:].tolist()
+    after = new.tree[new.tree[:, 0] == owner, 1:].tolist()
+    assert before == [[4, 2], [5, 4]]
+    assert after == (before if near_midpoint else [[5, 4]])
+    assert torch.equal(old.root, new.root)
+    assert torch.equal(old.edges.triangles, new.edges.triangles)
+    assert bars(cech_persistence(x, INF, 2)) == exact_complex("cech", x.cpu(), INF, 2)
+
+
+def test_dense_two_witness_probe_and_fallback(monkeypatch):
+    """Exercise the actual crossover as well as the dense public path."""
+    x = torch.cat((_two_witness_cloud(), 3 + cloud("uniform", 250, 4, 480)))
+    assert cech_h2._witnesses(planner.build_graph(Cech, x[:-1], INF), INF) == 0
+    g = planner.build_graph(Cech, x, INF)
+    E = len(g.length)
+    ends = g.ends(slice(E))
+    assert E > 24 * len(x) and cech_h2._witnesses(g, INF) == 2
+    assert cech_h2._witnesses(g, 100.) == 0
+    assert cech_h2._witnesses(g._replace(length=g.length[:-1]), INF) == 0
+    assert cech_h2._witnesses(g._replace(points=x[:, :3]), INF) == 0
+    with monkeypatch.context() as m:
+        m.setattr(cech_h2, "_witnesses", lambda *args: 0)
+        old = cech_h2.search(g, ends, INF, E + 1)
+        expected = cech_persistence(x, INF, 2)
+    monkeypatch.setattr(cech_h2, "_MEMBERS", 1 << 18)
+    new = cech_h2.search(g, ends, INF, E + 1)
+    _by_owner(new)
+    assert len(new.tree) < len(old.tree)
+    assert torch.equal(old.root, new.root)
+    assert torch.equal(old.edges.faces[:E], new.edges.faces[:E])
+    assert torch.equal(old.edges.triangles, new.edges.triangles)
+    assert torch.equal(old.edges.value, new.edges.value)
+    selected = []
+    select = cech_h2._witnesses
+
+    def observe(g, limit):
+        selected.append(select(g, limit))
+        return selected[-1]
+
+    monkeypatch.setattr(cech_h2, "_witnesses", observe)
+    for a, b in zip(cech_persistence(x, INF, 2), expected, strict=True):
+        assert torch.equal(a, b)
+    assert selected == [2]
+
+
+def _changed_parent_cloud():
+    return torch.tensor([
+        [-.5, 0, 0, 0], [.5, 0, 0, 0], [0, .75, 0, 0], [0, 0, 21 / 64, 0],
+        [5 / 32, 5 / 32, 1 / 4, -7 / 32], [0, 1 / 4, -15 / 16, 1 / 16],
+    ], device="cuda", dtype=torch.float32)
+
+
+def test_two_witness_changed_projection(monkeypatch):
+    """Triangle 012 switches from point 4 to the root 3 in the boundary of 0125."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
+    from flash_ph import h2
+
+    x = _changed_parent_cloud()
+    g = planner.build_graph(Cech, x, INF)
+    E = len(g.length)
+    ends = g.ends(slice(E))
+    owner = int(((ends[:, 0] == 0) & (ends[:, 1] == 1)).nonzero()[0, 0])
+    truth = exact_complex("cech", x.cpu(), INF, 2)
+
+    def projected(records):
+        search = cech_h2.search(g, ends, INF, E + 1)
+        assert int(search.root[owner]) == 3
+        assert search.tree[search.tree[:, 0] == owner, 1:].tolist() == records
+        assert bars(cech_persistence(x, INF, 2)) == truth
+        # Isolate the tetrahedron found through a different edge. For one
+        # column the high half of every flow key is zero.
+        cells = [i for i, (e, a, b) in enumerate(search.cells.tolist())
+                 if sorted(ends[e].tolist() + [a, b]) == [0, 1, 2, 5]]
+        assert len(cells) == 1 and int(search.cells[cells[0], 0]) != owner
+        keys = h2._flow(g, ends, search, search.cells[cells])
+        return sorted(sorted(set(ends[t].flatten().tolist())) for t in search.edges.triangles[keys])
+
+    assert projected([]) == [[0, 1, 5], [0, 2, 3], [0, 2, 5], [1, 2, 5]]
+    monkeypatch.setattr(cech_h2, "_witnesses", lambda *args: 0)
+    assert projected([[2, 4]]) == [[0, 1, 5], [0, 2, 4], [0, 2, 5], [1, 2, 5]]
+
+
+def test_two_witness_offsets_in_one_batch(monkeypatch):
+    """Remove a leading base and an entire edge before a surviving three-base edge."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
+    pair, change = _two_witness_cloud(), _changed_parent_cloud()
+    fork = pair.new_tensor([
+        [-.5, 0, 0, 0], [.5, 0, 0, 0], [0, .8, 0, 0], [0, .3, .7, 0], [0, .3, -.7, 0],
+    ])
+    change[:, 0] += 4
+    fork[:, 0] += 8
+    g = planner.build_graph(Cech, torch.cat((pair, change, fork)), INF)
+    E = len(g.length)
+    ends = g.ends(slice(E))
+    owners = [int(((ends[:, 0] == p) & (ends[:, 1] == p + 1)).nonzero()[0, 0])
+              for p in (0, 6, 12)]
+    first, empty, last = owners
+    with monkeypatch.context() as m:
+        m.setattr(cech_h2, "_witnesses", lambda *args: 0)
+        old = cech_h2.search(g, ends, INF, E + 1)
+    assert old.start[owners, 1].tolist() == [2, 1, 3]
+    assert old.tree[old.tree[:, 0] == first, 1:].tolist() == [[4, 2], [5, 4]]
+    assert old.tree[old.tree[:, 0] == empty, 1:].tolist() == [[8, 10]]
+
+    # The atomic allocation order varies. Put these three full member spans
+    # last, in order, so a missed offset write cannot pass by starting at zero.
+    original = cech_h2.kernels.filter_bases
+
+    class Ordered:
+        def __getitem__(self, grid):
+            assert grid == (E,)
+
+            def launch(*args, **kwargs):
+                start, span, members = args[14:17]
+                active = (start[:, 1] > 0).nonzero().flatten().tolist()
+                order = [e for e in active if e not in owners] + owners
+                saved = members.clone()
+                pos = 0
+                for e, (begin, count) in zip(order, span[order].tolist(), strict=True):
+                    members[pos:pos + count] = saved[begin:begin + count]
+                    span[e, 0] = pos
+                    pos += count
+                original[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(cech_h2.kernels, "filter_bases", Ordered())
+    new = cech_h2.search(g, ends, INF, E + 1)
+    _by_owner(new)
+    assert new.start[owners, 1].tolist() == [1, 0, 3]
+    assert len(new.tree) > 4
+    assert new.start[[first, last], 0].tolist() == [len(new.tree) - 4, len(new.tree) - 3]
+    assert new.tree[-4].tolist() == [first, 5, 4]
+    assert torch.equal(new.tree[-3:], old.tree[old.tree[:, 0] == last])
+    assert int((new.cells[:, 0] == last).sum()) == 2

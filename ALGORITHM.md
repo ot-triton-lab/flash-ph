@@ -690,6 +690,86 @@ edge use the same local list. Once the batch has finished, its parent records an
 tetrahedra are kept, the parent offsets advance by the number of bases in preceding
 batches, and the common-neighbour storage can be reused.
 
+**Two witnesses on complete graphs.** For at least 256 distinct points, a
+separate pass runs when the current limit is infinite, all $n(n-1)/2$ squared
+lengths are finite and the number of retained
+coordinates is between 4 and $2^{20}$ inclusive. The limit here is the internal
+one. A finite cutoff beyond the bounding-box test can already have been replaced
+by infinity. This pass can rule out all fourth points of a base $pqx$ at once.
+
+Write $g=g_x$, $f=f_x$, $a=1-2g$, $b=2|u_x|$. Restrict the test to
+$1/4\le g\le1/2$ and $0\le b\le a$. For a possible fourth point $y$,
+$g_y\le g$ and every squared distance is at most 1. Put
+$H=4-(a-b)^2$ and $U=4g^2 H/(4gH-(a+b)^2)$. Then $4|h|^2\le U$
+for any minimum ball supported by $p,q,x,y$.
+
+To see this, take nonnegative barycentric weights $w$ of the centre and put
+$r=w_x+w_y$, $v=w_x-w_y$, $t=|w_p-w_q|$. The squared diameter is
+$4\sum_{i<j} w_i w_j |ij|^2$. The two squared distances from $x$ to the endpoints
+sum to $1+2g$ and differ by $b$. Those from $y$ have at most this sum and are
+each at most 1. Giving the heavier endpoint the larger distance in both pairs yields
+
+$$4|h|^2\le 4gr(1-r)-t^2-v^2+t[(a+b)r+(b-a)v].$$
+
+Maximizing the right side over $v$, then $t$, gives
+$4gr-[4g-(a+b)^2/H]r^2$. Maximizing over $r$ gives $U$.
+
+First use the actual edge root $s$. For a second test take the first neighbour
+$w$ attaining the largest positive pair lower bound in step 2, breaking ties by
+lane. Use $D,A,B$ for $s,w$ as in **Coordinates**. If $D>8192m$ and
+$A,B<-128m$, give $s,w$ the weights $\alpha=A/(A+B)$ and $1-\alpha$,
+requiring $0<\alpha<1$. For either test let $Z,G$ be the same convex
+combination of the witnesses' perpendicular vectors and of their $g$ values.
+If neither point is inside the ball, $2h\cdot Z\le G$. A sphere through
+$p,q,x$ requires $2h\cdot z_x=g$. Set
+$C=z_x\cdot Z$, $D=f|Z|^2-C^2$ and $A=Gf-gC$. When $A<0$, projecting off
+$z_x$ and applying Cauchy–Schwarz gives the necessary inequality
+
+$$A^2\le (Uf-g^2)D.$$
+
+Consequently a strict violation puts a real witness inside every candidate
+ball. This also covers a witness equal to $y$ on the candidate sphere.
+Its constraint then holds with equality. The convex combination only tests
+the inequality. The replacement in
+the boundary uses $s$ itself, which must also lie strictly inside the ball of
+$pqx$. This can change the parent and the projected columns. The argument
+under **Tetrahedra that can be left out** applies with either valid parent.
+
+The bounds above are in exact arithmetic. The float64 tests use $\eta=8192m$
+with $m$ as in **Margins** below. Require $4gH-(a+b)^2\ge 2.75$, $f>\eta$,
+and both normalized squared sides of $x$ at least $0.001$, so the usual
+triangle slope applies. For the root alone require $D>\eta$,
+$A<-\max(\eta,2^{-18})$ and the same $8m$ triangle interior test as in step 5.
+Only then can either test exclude the base. For the pair also require
+$\eta<|Z|^2\le 1$, $D>\eta$ and $A<-\eta$ with the combined vector.
+In both tests exclusion requires $A^2>\max(Uf-g^2,0)D+\eta$.
+
+The slack is dimensionless. Treat the computed $\alpha$ as a proposed
+convex weight. Its accuracy as an optimizer is immaterial. For normalized
+sites on earlier edges, $f, |Z|^2, |C|$ are bounded by 0.751 allowing for
+roundoff. To check sensitivity, hold the height bound $U$ fixed and allow
+a perturbation of $2\delta$ in each of the right sides $g,G$ of the two
+projection constraints, with $\delta=512m$. This moves $A$ by at most
+$2(f+|C|)\delta<3.01\delta$. With $|A|<0.753$, $|g|<0.501$ and
+$D<0.565$, the change in the squared test is bounded by
+$3.01\delta(2|A|+3.01\delta)+2\delta(2|g|+2\delta)D<6\delta$.
+The remaining slack accommodates rounding of the normalized quantities
+and the cap. The cap denominator is at least 2.75 and the test avoids
+division by a near-zero determinant.
+
+For the original squared diameter $V$ of $pqx$, the float32 radii obtained
+from $V$ and $V(1+m)$ must agree and lie in $[2^{-125},2^{126}]$. Also
+require $V<T(1-m)$. This keeps any base that could trigger the rounding
+repair below. Failed tests leave the original search in place.
+
+The pass stores one extra 32-bit witness index per edge in the batch and
+clears only a base's active marker. The same vertex stays available
+as a witness and fourth point for other bases. Within a batch the retained
+indices increase in the original member array. The first retained index of
+each nonempty edge either starts this index array or follows an index smaller
+than the edge's original span start. This identifies the correct writer of
+each parent offset even when the first base was removed.
+
 Triangles without a parent are the rows of the first matrix. The flow and the two reductions
 are those of Section 3.7, with tetrahedra in place of chords.
 
@@ -703,6 +783,7 @@ $m = (d + 8)\, 2^{-47}$, in units of $L$. That is 64 times the error of the floa
 | $pqx$ is so obtuse that it needs no search of its own | $64m$ |
 | $s$ is inside all balls on $pq$, or no ball on $pqx$ is left | $128m$ |
 | $s$ is inside the ball of a tetrahedron, which is left out | $256m$ |
+| Additional slack on the squared projection test for a complete graph | $8192m$ |
 
 They grow from the edge to the triangle and then to the tetrahedron, so that a
 tetrahedron is only left out if all triangles with the same ball have parents or drop out. If a
