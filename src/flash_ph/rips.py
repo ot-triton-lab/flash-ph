@@ -159,8 +159,8 @@ def _scan_order(x: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, f
     apart than the window in the projection are not below the cutoff.
 
     The widest axis is the default. Points on its normal planes, such as two sides
-    of a square, all share one value. A sample estimates whether the second axis or
-    a diagonal of both has far fewer close pairs. It affects the cost only.
+    of a square, all share one value. Sample up to five axes and both diagonals
+    of the widest two. Their estimated pair counts affect the cost only.
     """
     n, d = x.shape
     span = np.ptp(x, axis=0)
@@ -168,7 +168,8 @@ def _scan_order(x: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, f
     key, window = x[:, first], cutoff
     if d > 1:
         span[first] = -1.0
-        a, b = key, x[:, int(span.argmax())]
+        second = int(span.argmax())
+        a, b = key, x[:, second]
         # The difference of a sum of two coordinates is at most sqrt(2) times the
         # distance. Twice the cutoff leaves room for relative rounding errors, and
         # the last term for those of sums at large offsets.
@@ -184,13 +185,28 @@ def _scan_order(x: np.ndarray, cutoff: float) -> tuple[np.ndarray, np.ndarray, f
             ends = np.searchsorted(values, values + width, side="right")
             return int(ends.sum()) - len(values) * (len(values) + 1) // 2
 
-        counts = [close_pairs(u, cutoff), close_pairs(v, cutoff),
-                  close_pairs(u + v, diagonal), close_pairs(u - v, diagonal)]
+        axes = [first, second]
+        counts = [close_pairs(u, cutoff), close_pairs(v, cutoff)]
+        plus, minus = close_pairs(u + v, diagonal), close_pairs(u - v, diagonal)
+        # Parallel lines can be constant on both widest axes. Try up to three
+        # more axes only if the original four projections are still crowded.
+        if min(plus, minus, *counts) >= 64:
+            span[second] = -1.0
+            for _ in range(min(3, d - 2)):
+                axis = int(span.argmax())
+                if span[axis] <= cutoff:
+                    break
+                axes.append(axis)
+                counts.append(close_pairs(x[sample, axis], cutoff))
+                span[axis] = -1.0
+
         best = int(np.argmin(counts))
-        # Small counts are noise, and then the widest axis is fast enough.
-        if counts[0] >= 64 and 4 * counts[best] < counts[0]:
-            key = (a, b, a + b, a - b)[best]
-            window = cutoff if best < 2 else diagonal
+        if counts[0] >= 64 and 4 * min(counts[best], plus, minus) < counts[0]:
+            if counts[best] <= min(plus, minus):
+                key = x[:, axes[best]]
+            else:
+                key = a + b if plus <= minus else a - b
+                window = diagonal
     index = key.argsort(kind="stable").astype(np.int32)
     return index, key[index], window
 

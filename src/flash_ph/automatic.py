@@ -6,14 +6,17 @@ import math
 import torch
 from torch import Tensor
 
-from flash_ph import edges, planner
+from flash_ph import certificates, edges, planner
 from flash_ph.boruvka import spanning_forest
 from flash_ph.edges import pair_squares
-from flash_ph.h1 import h0_h1
+from flash_ph.h1 import covered_diagrams, h0_h1, unbounded_rips_3d
 from flash_ph.late import Late
+from flash_ph.planner import Strategy
 
 # Fewer points than this are inexpensive even with one distant point.
 _MOST_FAR = 64
+# Amortize a spatial subdivision over a large graph.
+_CECH_MIN = planner.COVER_MIN
 
 
 def _h0(late: Late) -> Tensor:
@@ -70,7 +73,39 @@ def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
     return points[others], kind.unit(kind.value(square.amin(0, keepdim=True)))
 
 
-def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False) -> list[Tensor]:
+def _solve(late: Late, max_dim: int, *, replay: bool, unbounded: bool,
+           has_outliers: bool, prefer_prefix: bool) -> tuple[Tensor, ...]:
+    """Execute the selected strategy and fall back on the original request."""
+    cover_min = _CECH_MIN
+    if max_dim == 2:
+        from flash_ph import h2
+
+        if late.kind.lune:
+            cover_min = h2._COVER_MIN
+
+    plan = planner.strategy(
+        late, max_dim, unbounded=unbounded, replay=replay, has_outliers=has_outliers,
+        prefer_prefix=prefer_prefix, cover_min=cover_min)
+    if plan is Strategy.REPLAY:
+        from flash_ph.rips_replay import solve
+
+        return solve(late)
+    if plan is Strategy.H0:
+        return (_h0(late),)
+    if plan is Strategy.WIDE_RIPS_H1:
+        return unbounded_rips_3d(late)
+    if max_dim == 1:
+        if plan is Strategy.CECH_COVER:
+            result = certificates.try_prefix(late, covered_diagrams)
+            if result is not None:
+                return result
+        return h0_h1(late)
+    return h2.solve(late, plan)
+
+
+def diagrams(
+    kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False, prefer_prefix=False,
+) -> list[Tensor]:
     """Sorted diagrams, keeping only bars of positive length above H0.
 
     ``cutoff`` is the square of a length.
@@ -86,6 +121,7 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=Fa
     h0[:repeats, 1] = 0
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
+    unbounded = cutoff == math.inf
     # All squared values are below twice that of the diagonal of a box around the points.
     if not replay and cutoff < math.inf and cutoff > 4 * float(
             (points.amax(0).double() - points.amin(0)).square().sum()):
@@ -101,18 +137,8 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=Fa
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
     try:
-        if replay:
-            from flash_ph.rips_replay import solve
-
-            merges, *found = solve(late)
-        elif max_dim == 2:
-            from flash_ph.h2 import h0_h1_h2
-
-            merges, *found = h0_h1_h2(late)
-        elif max_dim:
-            merges, *found = h0_h1(late)
-        else:
-            merges, found = _h0(late), []
+        merges, *found = _solve(late, max_dim, replay=replay, unbounded=unbounded,
+                                has_outliers=bool(far), prefer_prefix=prefer_prefix)
     except torch.cuda.OutOfMemoryError as error:
         raise MemoryError("The diagrams need more memory, please set a smaller cutoff") from error
     merges = torch.cat((kind.unit(merges), *far))

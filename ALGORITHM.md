@@ -313,6 +313,23 @@ simplified form, like a path in a union-find. If the sums get too long, reduced 
 as bits instead. Matrices with at most 8,192 births and 131,072 entries skip the passes on the
 GPU.
 
+Many terms in long columns can drop out immediately. The density test can also
+precede GPU elimination, so the CPU may receive a smaller matrix under the
+same dense classification. For a dense classification and $8192 \le n < 2^{31}-1$
+births at the CPU, the solver first tries sparse substitution with limits.
+For $m$ keys, the trial reserves
+$B = \max(8192,\min(2^{23},\lfloor m/8\rfloor))$ 32-bit slots for saved sums.
+The trial charges the full length of each requested sum and one per extra link followed
+on a singleton chain. The cumulative charge
+may reach at most $\min(B,8192+i)$ after reading $i$ input keys. If the trial hits a
+limit it discards all its local state and starts the bit reduction from the unchanged
+keys. Once every birth has a pivot, later columns cannot change any pair.
+
+The input scan, charged substitutions and copies of new or simplified sums take
+$O(m+B)$ work in total. Each new sum occupies fresh slots, and a rewritten sum fits
+in a previously charged range. The trial also initializes $O(n)$ storage for $n$
+births. These empirical limits exclude the work and memory of a possible restart.
+
 ### 3.5 Stopping early
 
 > If no H1 class is left at a limit $T$, and every later critical edge joins two components,
@@ -325,9 +342,14 @@ edges often join an outlier or a distant cluster. For Rips with different length
 critical edges form the relative neighbourhood graph, and Koyama et al. count them to stop once
 all classes are dead.
 
-The first graph has about 24 edges per point, and at least 262,144. This needs at most 64
-coordinates, and 8 times as many pairs below the cutoff. Otherwise there is only one graph
-with all of them. Later critical edges are found without listing the pairs
+The trial graph normally targets 24 edges per point, with a minimum target of 262,144.
+For unbounded Rips through H1 on CUDA, a larger trial can avoid building and searching
+a second graph. With three varying coordinates, $2^{17}$ through $2^{20}$ distinct points,
+no removed outliers and room for twice the target, try 40 edges per point. If the larger
+attempt runs out of space or overflows, retry the ordinary schedule. Retain the original
+24-edge floor when comparing the cost of including distant pairs. Both schedules need
+at most 64 coordinates and more than eight times the target in pairs below the cutoff.
+Otherwise there is only one graph with all of them. Later critical edges are found without listing the pairs
 (Section 3.6). Then the limit is set a little behind the last one, unless leaving out the last
 $n / 64$ makes the graph much smaller. If classes are left at the limit, the triangles
 that end them are searched among later pairs. If that would take longer than a larger graph,
@@ -436,6 +458,17 @@ out, and further roots are the critical triangles. For a chord $xy$, the four fa
 flow down in this way, with one warp and a stack in memory per chord. Only parents other than
 the first root are stored.
 
+Each stack belongs to one column. An overflow invalidates every partial
+answer for that column. We double the stack and retry the batch if it
+still fits in 64 MiB of stack space and within the batch limit. For larger
+retries we retain completed columns and split the failed indices to fit
+the next batch. A retry uses the original column numbers in its output
+keys. After cancelling
+equal keys in pairs, all remaining entries of a column occupy one
+contiguous interval in one successful batch. Prefix sums of their lengths
+give the final offsets. Moving those intervals preserves the row order
+within each column and needs no sort of the combined output.
+
 **Two reductions.** The boundaries of the critical triangles are reduced as in H1. Those that end
 a class have independent boundaries, and every other critical triangle has a unique completion
 to a cycle by such triangles before it. So cycles are determined by their other coordinates, and the
@@ -447,14 +480,82 @@ ones can have very long boundaries. On a sphere, many of them surround it.
 For 20,000 points in the unit cube with 1.3 million edges and 318 million tetrahedra, 3,382
 chords remain, and H0, H1 and H2 take 20 ms on an A40.
 
+**Covering a three-dimensional box.** For a large unbounded Rips H2 request,
+the solver can try one graph before the ordinary growth loop. Let $\delta$
+bound the distance from every point in the bounding box to its nearest
+sample. For an edge $pq$ of length $L \ge 19\delta/8$ its earlier link
+is nonempty and connected. To see this, fix a sample within $\delta$ of
+the midpoint $m$. Both incident edges are strictly shorter than $L$.
+
+For any earlier common neighbour $x$, take the centre $z$ of the smallest
+ball containing $p,q,x$. If the angle at $x$ is at least a right angle,
+$z=m$. Otherwise it is the largest angle and at least 60 degrees. The
+circumradius is then at most $L/\sqrt{3}$. In both cases $z$ is in the
+triangle, $|z-m| \le L/\sqrt{12}$, and the segment $zm$ lies in the
+perpendicular bisector inside the box. Divide the segment into four
+equal parts. At each division point, including both ends, choose a sample
+within $\delta$, using the fixed sample at $m$. The distance to either
+endpoint $p,q$ is at most $L/\sqrt{3}+\delta<L$, and this also bounds
+the distance from $x$ to the first sample. Consecutive samples have
+distance at most $L/(4\sqrt{12})+2\delta<L$. Dropping repeated samples
+gives a path in the earlier link, even with ties.
+
+Consequently such an edge can neither join components nor create a new
+H1 or H2 class. For H2, a cycle uses an even number of triangles through
+$pq$. For each pair, a link path gives tetrahedra whose boundaries
+remove the pair, introducing only earlier triangles. Older classes
+can still die. The solver checks for one component and no surviving
+higher classes before returning.
+
+A host traversal encloses binary32 coordinates in integer grid cells.
+Each subbox needs a sample with an upper distance bound at all eight
+corners. Convexity gives the bound throughout the box. Binning and
+search budgets can only reject a certificate or enlarge the bound.
+The squared limit is rounded outwards. A loose or unavailable bound,
+excess edge count, allocation failure or surviving class leaves the
+ordinary unbounded solve available.
+
 **Stopping early.** Only an edge with a disconnected link can start an H2 class or end an H1
 class. If no later link is disconnected and no H2 class is left, the later critical edges
 complete all three diagrams. The search of Section 3.6 looks for such links. It also lists
 connected ones when float32 is too coarse, so those that it finds are searched once more in float64,
 one by one. On closed surfaces, links of long pairs are wide rings without a centre, and very many
-pairs stay open. For up to 8,192 points, the search for H1 in a graph of all pairs decides then, with
-the rows of bits of Section 3.3. It orders later edges in another way if their lengths agree, so
-equal ones rule it out. If a link is disconnected, or if no search is fast enough,
+pairs stay open. For up to 8,192 points, when the full graph fits the edge budget and
+the prefix is dense enough, an H1 search on all pairs can decide this with the bit
+rows of Section 3.3. It orders later edges in another way if their lengths agree, so
+equal ones rule it out.
+
+**Checking later links without their forests.** For unbounded Rips on up to
+32,768 distinct points, a connectivity check can follow an inconclusive search
+when the full graph exceeds the fixed pair limit or the memory-dependent edge
+budget. The check has its own space estimate.
+This is tried only after all current H2 classes have died and
+when the next graph would bring all pairs within the density budget. The check
+sorts the upper triangle stably by float64 squared distance. Its row-major order
+breaks ties by endpoint number, as in `Late.keys`. This matters because earlier
+steps have already accounted for critical edges beyond the graph.
+
+The first bitmap contains exactly the edges below the current squared limit.
+Successive bitmaps bracket the earlier neighbours of every later edge.
+The test of Section 3.3 must prove that each such link is nonempty and connected,
+using exact rank comparisons for links left open by the bitmaps. A nonempty link
+prevents a new H0 merge or H1 birth. A connected link leaves no critical triangle
+to end H1 or start H2. Induction over the later edges therefore proves that the
+diagrams are complete. The check still takes quadratic space. It keeps an
+eight-byte witness slot per pair and builds no parent forests for later links.
+
+When the estimated 72 bytes per pair for a single sort do not fit, the check
+can sort two consecutive halves of the upper triangle. It releases the endpoints
+after computing the squares and regenerates them after sorting. The rank of a
+pair within its half increases by the number of earlier pairs in the other half.
+This counts strictly smaller squares for the left half and smaller or equal
+squares for the right half, so the stable order is unchanged. Each pair needs one
+binary search in the other half.
+The two-run path estimates 44 bytes per pair and holds fewer adjacency bitmaps.
+These estimates select a schedule. A failed allocation or an inconclusive
+check leaves the ordinary graph growth in charge.
+
+If a link is disconnected, or if no search proves completion,
 the graph is extended to about four times as many edges. If all H2 classes left started below half
 of the current limit, it is extended at least up to the last H2 death in a sample. So clouds
 without a cutoff are fast if no void lives long. A distant cluster may
@@ -473,6 +574,79 @@ Giunti, Schenfisch and Scolamiero, [arXiv:2612.07128](https://arxiv.org/abs/2612
 For points in general position and up to dimension three, this leaves edges, acute triangles, and
 tetrahedra around their centre, whose balls have no point inside. With ties, right triangles and
 flat tetrahedra can remain as well.
+
+**First limit for unbounded higher-dimensional Čech H2.** When the
+sampled estimate exceeds half the available pairs, the usual planner can
+round up to a full graph. With four or more active coordinates, if the
+estimate is still below the total and the graph fits the existing pair
+budget, try the sampled prefix instead. This can avoid enumerating many
+tetrahedra on long edges. Edges exactly at the limit stay in the tail.
+
+The estimate only sets the first search limit. The search still keeps the
+critical edges outside the graph. An open H2 class requires another graph.
+Otherwise the usual suffix search must rule out later critical triangles,
+including ones whose longest edge is already in the graph. If it cannot,
+the planner raises the limit as before. A failed attempt can therefore do
+more work than a full graph alone.
+
+**A single graph for unbounded three-dimensional Čech.** For H1 and H2,
+`_cech_cover.py` can bound all changes by bounding empty support balls.
+The pairing above works even if several faces have the same ball. Within
+the group for one ball, toggle a fixed interior point, processing larger
+cofaces first. This preserves the ball since the point lies on no support.
+A face and coface of equal value have the same ball by uniqueness of
+the minimum enclosing ball. It suffices to include every empty ball whose
+centre is in the convex hull of its nearest sites. This condition concerns
+Čech simplices only. The Rips argument in section 3.7 requires a bound on
+the nearest distance everywhere in the box.
+
+A power-of-two scaling and integer translation enclose each site coordinate
+in $[p,p+1]$. The initial floor is exact after promotion from normal float32
+to float64. Shifting all translated integers right by $k$ gives the floor
+at the coarser scale. Invalid or subnormal inputs skip this optimization.
+A heuristic picks the integer bin width $P$ and a target radius $P/2$.
+The following checks establish the bound independently of that choice.
+
+1. Split each bin into $4^3$ cells. For each site compute an upper bound
+   on its squared distance from every point of a cell by summing the
+   squares of the farthest endpoint differences on all axes. Any one
+   witness at or below the target covers the entire cell.
+2. For each remaining cell, inspect the bin and its 26 neighbours in full.
+   With $U$ the smallest of the upper bounds, retain every site with a
+   squared distance lower bound at most $U+\lfloor U/2^{23}\rfloor+1$.
+   Every site outside these bins is at least $P$ away. Decline if the
+   retained threshold reaches $P^2$ or any list would overflow. The list
+   now contains all nearest sites throughout the cell, including ties.
+   For $P\le8192$, $3(2P+1)^2<2^{30}$ bounds every squared sum used here.
+3. Bisect each remaining cell on all axes. Reuse its original site list,
+   testing distance bounds again on each child. For a positive radius
+   $R$ with centre $c=\sum_i w_i p_i$ supported on the sphere, each
+   $w_i R=\lVert\sum_{j\ne i}w_j(p_j-c)\rVert\le(1-w_i)R$, so
+   $w_i\le1/2$. In any projection, twice the projected centre must lie
+   between the sums of the two smallest and two largest site projections.
+   Test the 13 directions in $\{-1,0,1\}^3$ up to sign, excluding zero,
+   enclosing both the site and centre coordinates. Disjoint intervals
+   rule out this child. Unresolved children at the depth limit contribute
+   their full upper bounds.
+
+Use the larger of the target and the surviving bounds, in squared units.
+Convert to squared diameter and enlarge by a factor $1+2^{-20}$ for the
+strict cutoff. Only the prefix search sees this limit. As a consistency
+check, require a connected graph with no open positive-dimensional bars.
+The bound itself rules out bars born and killed later. If a check fails or the
+workspace would exceed the budget, the original request continues through
+the ordinary planner.
+
+**Budget and retry for both 3D bounds.** Given a planner budget of $B$
+edges, `certificates.py` caps the marked pairs for Čech at the smaller of
+$128n$ and $\lfloor 7B/8\rfloor$. For Rips the cap is the smaller of $320n$
+and $\lfloor 3B/4\rfloor$. Skip the bound if the cap is below $64n$ for
+Čech or $128n$ for Rips. Count ambiguous marks toward the cap before
+expanding the tiles. These limits reserve workspace and affect scheduling
+only. Each proof supplies its own strict squared limit. If either bound
+is unavailable, its graph does not fit, or the reduction leaves multiple
+components or open higher classes, release the attempt and retry with
+the original cutoff.
 
 **Parents.** In boundaries, a triangle $abc$ with a point $s$ inside its ball becomes
 $abs + acs + bcs$, which have smaller balls. Only if $abc$ has a right angle at $c$, $abs$ is an
@@ -516,7 +690,12 @@ all four weights are positive, and $4|h|^2 = P / D$. If not, the ball is that of
 
 1. A point with $g < 0$ and $g^2 > W f$ is inside all these balls, and settles $pq$. In dense
    graphs, one warp per edge first tries 32 near neighbours of $p$, or 64 with more than three
-   coordinates. This settles most edges.
+   coordinates. In three dimensions the warps visit edges in spatial tile order so nearby
+   searches can reuse points and lists. The original ranks still decide all ties. The warp
+   evaluates the inequality on coordinates in float64 and nominates the first passing point.
+   Only that point needs a lookup at $q$. The probe settles the edge only after verifying both
+   earlier ranks and repeating the test with stored lengths. Without a verified witness the
+   full search still follows.
 2. One program per other edge takes the common neighbours up to $4L/3$. Let $s$ be the point deepest
    in the ball of $pq$, and consider balls with neither $s$ nor $x$ inside. Write $A_s$ and $A_x$ for
    $A$ and $B$ of the points $s$ and $x$. If $A_s < 0$, and $x$ is on the sphere or $A_x < 0$, then $2h \cdot (A_s z_s + A_x z_x) \ge P$. This vector has
@@ -534,6 +713,93 @@ all four weights are positive, and $4|h|^2 = P / D$. If not, the ball is that of
    $g_y \le g_x$ as fourth vertex. A point $s$ is inside the ball of $pqxy$ if
    $D g_s < A c_{xs} + B c_{ys}$. One look-up of $|ys|$ tests $s$ against $y$ and $y$ against $s$.
 
+Steps 2–5 run in batches of edges with the same scan width. Each lane can emit at most
+one common neighbour, so a batch of $b$ edges of width $w$ needs at most $bw$ records.
+We keep $bw \le 2^{26}$, or 1 GiB for four 32-bit integers per record. All bases of an
+edge use the same local list. Once the batch has finished, its parent records and
+tetrahedra are kept, the parent offsets advance by the number of bases in preceding
+batches, and the common-neighbour storage can be reused.
+
+**Two witnesses on complete graphs.** For at least 256 distinct points, a
+separate pass runs when the current limit is infinite, all $n(n-1)/2$ squared
+lengths are finite and the number of retained
+coordinates is between 4 and $2^{20}$ inclusive. The limit here is the internal
+one. A finite cutoff beyond the bounding-box test can already have been replaced
+by infinity. This pass can rule out all fourth points of a base $pqx$ at once.
+
+Write $g=g_x$, $f=f_x$, $a=1-2g$, $b=2|u_x|$. Restrict the test to
+$1/4\le g\le1/2$ and $0\le b\le a$. For a possible fourth point $y$,
+$g_y\le g$ and every squared distance is at most 1. Put
+$H=4-(a-b)^2$ and $U=4g^2 H/(4gH-(a+b)^2)$. Then $4|h|^2\le U$
+for any minimum ball supported by $p,q,x,y$.
+
+To see this, take nonnegative barycentric weights $w$ of the centre and put
+$r=w_x+w_y$, $v=w_x-w_y$, $t=|w_p-w_q|$. The squared diameter is
+$4\sum_{i<j} w_i w_j |ij|^2$. The two squared distances from $x$ to the endpoints
+sum to $1+2g$ and differ by $b$. Those from $y$ have at most this sum and are
+each at most 1. Giving the heavier endpoint the larger distance in both pairs yields
+
+$$4|h|^2\le 4gr(1-r)-t^2-v^2+t[(a+b)r+(b-a)v].$$
+
+Maximizing the right side over $v$, then $t$, gives
+$4gr-[4g-(a+b)^2/H]r^2$. Maximizing over $r$ gives $U$.
+
+First use the actual edge root $s$. For a second test take the first neighbour
+$w$ attaining the largest positive pair lower bound in step 2, breaking ties by
+lane. Use $D,A,B$ for $s,w$ as in **Coordinates**. If $D>8192m$ and
+$A,B<-128m$, give $s,w$ the weights $\alpha=A/(A+B)$ and $1-\alpha$,
+requiring $0<\alpha<1$. For either test let $Z,G$ be the same convex
+combination of the witnesses' perpendicular vectors and of their $g$ values.
+If neither point is inside the ball, $2h\cdot Z\le G$. A sphere through
+$p,q,x$ requires $2h\cdot z_x=g$. Set
+$C=z_x\cdot Z$, $D=f|Z|^2-C^2$ and $A=Gf-gC$. When $A<0$, projecting off
+$z_x$ and applying Cauchy–Schwarz gives the necessary inequality
+
+$$A^2\le (Uf-g^2)D.$$
+
+Consequently a strict violation puts a real witness inside every candidate
+ball. This also covers a witness equal to $y$ on the candidate sphere.
+Its constraint then holds with equality. The convex combination only tests
+the inequality. The replacement in
+the boundary uses $s$ itself, which must also lie strictly inside the ball of
+$pqx$. This can change the parent and the projected columns. The argument
+under **Tetrahedra that can be left out** applies with either valid parent.
+
+The bounds above are in exact arithmetic. The float64 tests use $\eta=8192m$
+with $m$ as in **Margins** below. Require $4gH-(a+b)^2\ge 2.75$, $f>\eta$,
+and both normalized squared sides of $x$ at least $0.001$, so the usual
+triangle slope applies. For the root alone require $D>\eta$,
+$A<-\max(\eta,2^{-18})$ and the same $8m$ triangle interior test as in step 5.
+Only then can either test exclude the base. For the pair also require
+$\eta<|Z|^2\le 1$, $D>\eta$ and $A<-\eta$ with the combined vector.
+In both tests exclusion requires $A^2>\max(Uf-g^2,0)D+\eta$.
+
+The slack is dimensionless. Treat the computed $\alpha$ as a proposed
+convex weight. Its accuracy as an optimizer is immaterial. For normalized
+sites on earlier edges, $f, |Z|^2, |C|$ are bounded by 0.751 allowing for
+roundoff. To check sensitivity, hold the height bound $U$ fixed and allow
+a perturbation of $2\delta$ in each of the right sides $g,G$ of the two
+projection constraints, with $\delta=512m$. This moves $A$ by at most
+$2(f+|C|)\delta<3.01\delta$. With $|A|<0.753$, $|g|<0.501$ and
+$D<0.565$, the change in the squared test is bounded by
+$3.01\delta(2|A|+3.01\delta)+2\delta(2|g|+2\delta)D<6\delta$.
+The remaining slack accommodates rounding of the normalized quantities
+and the cap. The cap denominator is at least 2.75 and the test avoids
+division by a near-zero determinant.
+
+For the original squared diameter $V$ of $pqx$, the float32 radii obtained
+from $V$ and $V(1+m)$ must agree and lie in $[2^{-125},2^{126}]$. Also
+require $V<T(1-m)$. This keeps any base that could trigger the rounding
+repair below. Failed tests leave the original search in place.
+
+The pass stores one extra 32-bit witness index per edge in the batch and
+clears only a base's active marker. The same vertex stays available
+as a witness and fourth point for other bases. Within a batch the retained
+indices increase in the original member array. The first retained index of
+each nonempty edge either starts this index array or follows an index smaller
+than the edge's original span start. This identifies the correct writer of
+each parent offset even when the first base was removed.
+
 Triangles without a parent are the rows of the first matrix. The flow and the two reductions
 are those of Section 3.7, with tetrahedra in place of chords.
 
@@ -547,6 +813,7 @@ $m = (d + 8)\, 2^{-47}$, in units of $L$. That is 64 times the error of the floa
 | $pqx$ is so obtuse that it needs no search of its own | $64m$ |
 | $s$ is inside all balls on $pq$, or no ball on $pqx$ is left | $128m$ |
 | $s$ is inside the ball of a tetrahedron, which is left out | $256m$ |
+| Additional slack on the squared projection test for a complete graph | $8192m$ |
 
 They grow from the edge to the triangle and then to the tetrahedron, so that a
 tetrahedron is only left out if all triangles with the same ball have parents or drop out. If a
@@ -751,9 +1018,8 @@ the vertex and 23 signed bits for its parent. If more than $2^{22}$ extra
 roots need complemented triangle IDs, the GPU widens the high byte to an
 int32 on restore, giving eight bytes per record.
 The batch offsets are accumulated as unsigned 32-bit indices. After H1,
-a projection needs both a surviving H2 birth row and a chord column.
-If either set is empty, the solver skips the transfer back to the device.
-Otherwise it releases the H1 face array before restoring the packed parents.
+the solver releases its face array. It restores the packed parents only
+when both an H2 birth and a chord column remain for projection.
 Their offsets still refer to the original order, so a projected boundary
 can follow a parent from any batch. If the graph can still grow, the solver
 retains the neighbour lists needed for the late search.
@@ -771,11 +1037,19 @@ integers. For $E$ true edges, $R$ extra roots and $C$ chords the data
 passed from scan to decode occupy $4E + 12(R+C)$ bytes before allocator
 overhead. This is only one part of device memory.
 
-For H1, the solver reads the root from each decision word in batches to
-recover both witness edges. It keeps the words until the H1 face and
-boundary buffers have been released. Only if H2 projection is needed
-does it then allocate the root array ($4E$ bytes) and parent range table
-($8E$ bytes), decode the words and release them.
+On SM80, when there are more than $2^{20}$ true edges and Triton's CUDA
+backend supports a register limit, certified scan widths 512 through 2048
+use at most 64 registers per thread. At width 2048 this allows two 512-thread
+blocks to fit in the SM register file. The limit applies only to the scan.
+Both passes retain their original neighbour order and root choices.
+
+The root gives both witness edges for H1. During pairing, the solver
+keeps the packed words and decodes roots a batch at a time. Once the
+witnesses have been released, only a solve with both H2 births and chords
+needs parent lookups. It extracts the counts into the cache state and
+reuses the packed words for roots. This avoids a separate root array and
+two state fields during H1, or $12E$ live bytes. A different stage may
+determine the peak of the whole solve.
 
 The first scan and replay use
 the same ordered neighbours, edge orientation, program width, insertion
@@ -785,6 +1059,115 @@ reconstruction therefore gives the same forest by induction on insertions.
 Each extra root is looked up by edge rank and opposite vertex to recover its
 original triangle number. Only after this step does a positive count
 publish the reconstructed range to subsequent kernels on the same stream.
+
+**A cone before the search.** For an edge $pq$ of rank $e$ orient the
+shorter earlier list at $p$. If $q$ is at position $d$, the link vertices
+are exactly positions $j<d$ whose vertex $v_j$ also has $qv_j$ of rank
+below $e$. Consider the first two neighbours $c_a=v_a$ as possible
+centres. Reuse one table over all edges oriented at $p$. At position $j$
+it stores a monotone label of the rank of $c_av_j$ for each anchor.
+With $u=\max(1,\lceil E/32767\rceil)$ use the rank divided by $u$ rounded
+down and capped at 32767. A diagonal entry has label zero. Rejected
+pairs and missing edges never compare strictly earlier than a true edge.
+
+Keep an anchor only if $a<d$ and its label at $d$ is strictly below
+$\lfloor e/u\rfloor$. Thus both edges to that centre are earlier than
+$pq$. Inspect the prefix in blocks. At $j$, form the set of remaining
+anchors whose label there could fail the test, including equal labels.
+One exact test of $qv_j$ suffices for all of them. If it is earlier, drop
+those anchors. An unresolved tie can reject a valid choice.
+
+If neither anchor survives and $d>0$, try the same test from $q$ using
+its own first two neighbours. The rank $e$ occurs exactly once in the
+incident list of $q$. By the orientation rule its position is at least
+$d$. Binary search the suffix starting there and check the rank and
+opposite vertex before using that slot. The two tests share the same
+table. Keep the earliest surviving anchor on the first successful side.
+An empty shorter prefix gives an empty link. All unresolved rows proceed
+to the ordinary scan.
+
+Any surviving centre $c$ cones the link. Match each simplex with longest
+edge $pq$ that omits $c$ to its coface obtained by adding $c$. Within this
+edge group every other downward step keeps $c$ or enters a strictly
+earlier group. Hence the matching is acyclic and respects every prefix.
+For an omitted tetrahedron $pqxy$, the identity $\partial^2(pqxyc)=0$
+over $\mathbb{F}_2$ gives
+
+$$
+\partial(pqxy) = \partial(pqxc) + \partial(pqyc)
+                + \partial(pxyc) + \partial(qxyc).
+$$
+
+The matching pairs $pqxc$ with $pqx$ and $pqyc$ with $pqy$.
+Both $pxyc$ and $qxyc$ are earlier. A decision word with root $c$
+and count zero suffices for later queries. The edge remains in the
+graph. The ordinary scan also emits no chord or additional root on such
+a link. Whichever root it chooses, the initial closed star contains the
+apex, which belongs to every subsequent attachment and connects it.
+The shortcut can change roots, parent choices and intermediate columns
+while preserving all persistence intervals through H2.
+
+For $M$ marked pairs, building both labels at each directed position
+needs at most $4M$ rank lookups. If the earlier prefix at $q$ has length
+$d_q$, locating the reverse position uses $O(\log \deg(q))$ rank reads.
+Beyond the two endpoint checks, the sweeps inspect at most $d+d_q$
+packed words, with at most one exact membership lookup per word.
+Even for $d=4$, $d_q$ can reach $\deg(q)-1$. For example, if four
+common neighbours form a cycle at the start of a 30,000-entry prefix
+at $q$, a reverse sweep may visit all 118 blocks before finding the
+obstructions. This additional work can cost more than the original search.
+
+The table uses one word per directed candidate, $8M$ bytes. The precheck
+runs only above one batch of true edges when that storage is at most a
+quarter of driver-free device memory. Masks, compaction and the residual
+queue also use space. If PyTorch cannot allocate storage when building
+or using the table, the graph is still intact and the scan retries
+without the table. The table and the temporary edge order and neighbour
+ranks are released before joining the output parts. The index need not
+pay off if few large links have cones.
+
+The scan can also reuse tests made while trying the roots. Let $T$ be the
+tested centres, including the winner $r$, and let $N[v]$ denote the closed
+neighbourhood using ranks below the current edge. Each lane first records
+$B(v)=T\cap N[v]$. The tested centres in the initial star are $S=B(r)$.
+The common centres $U=\bigcap_{s\in S} B(s)$ belong to $S$ since $r\in S$.
+One bitwise intersection computes both sets, using the winning lane for
+$S$ and all lanes in $S$ for $U$.
+
+Initially seen vertices keep the mask $M(v)=S\cap B(v)$. For a vertex $x$
+outside the star, start with $D=S\cap B(x)$. If $D$ meets $U$, keep
+$M(x)=D$. A centre in $D\cap U$ connects every vertex of $D$ inside the
+attachment of $x$. Otherwise keep just the lowest set bit of $D$, or an
+empty mask if $D$ is empty. Thus each nonempty $M(x)$ is a connected
+subset of the neighbours of $x$ already in the forest. Each lane keeps
+its mask even after insertion, so $M(v)\subseteq N[v]$ throughout.
+
+Let $A$ be the neighbours of $x$ already in the forest. Every $v\in A$
+sharing a mask bit with $x$ belongs to the component of $M(x)$, since it
+equals or touches the centre named by that bit. Each centre of $M(x)$
+retains its own bit. Test the remaining seen vertices first, along with
+failed insertions that may become eligible. If $M(x)$ is nonempty and
+no remaining seen vertex is adjacent to $x$, then $A$ is nonempty and
+connected. The scan can insert $x$ without a chord and defer the first
+parent lookup to reconstruction. Otherwise recover the full attachment.
+If the first parent belongs to the certified subset, the search can
+start with that whole subset. Otherwise it starts from the first parent
+alone. Either choice reaches the same component, leaving the same first
+representative of every other component. An empty $M(x)$ gives the
+ordinary search. The mask uses up to eight bits per lane during one search
+and adds no persistent array. Rows with more than four positions per
+thread use the ordinary search to limit register pressure. A failed
+certificate can cost extra work.
+
+For a certified search of power-of-two width $W$, let $i<W$ be the
+lane's priority. Store $i$ for a fresh vertex, $W+i$ for a failed one,
+$2W$ for a seen one and $2W+1$ for nonmembers and padding, followed by eight low mask
+bits. The smallest pending priority is unique, so a single minimum
+selects the same vertex and its centre mask. Bit $W$ of the priority
+field distinguishes failed vertices. Clearing that bit on a neighbour
+of a newly inserted vertex restores its original priority. The component
+search likewise gives the frontier priority before the remaining
+vertices. These encodings exist only within a program.
 
 At most $2^{24}$ triples and as many index entries are cached. A miss
 rebuilds all exceptional parents on the requested edge. If a layer needs
@@ -807,6 +1190,25 @@ temporary layers, all emitted cells, output keys and reduction fill are
 separate constraints. The cache bound alone gives no guarantee of success.
 
 ### CPU Memory
+
+For H2, giotto-ph 0.2.4 can overflow its signed 64-bit simplex index
+when $n$ exceeds 121,977, even on a graph without triangles. Above this
+limit, after dropping isolated vertices, CPU diagrams use the vertex-biconnected
+blocks of the final graph. An iterative depth-first search partitions the
+edges. Bridges do not enter any cycle. Each simple cycle and each simplex
+of dimension at least two lies in a single block. Thus at every earlier
+filtration value the cycle spaces and boundary spaces in positive dimensions
+split over those same blocks, compatibly with inclusion. H0 uses the original
+global forest.
+
+Blocks are packed whole, copying articulation vertices to keep different
+blocks disjoint. Each batch fits the backend limit. A single oversized cycle
+contributes one essential H1 bar born at its last edge. For other oversized
+blocks, orient the edges by degree and break ties by vertex index. A triangle
+exists exactly when a vertex has two forward neighbours joined by an edge.
+If there is none, every prefix is a graph. Each edge rejected by Kruskal
+starts an essential H1 class and H2 stays empty. Oversized blocks containing
+triangles still raise an explicit overflow error.
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 Automatic diagrams hold what the GPU leaves of the matrices of births and

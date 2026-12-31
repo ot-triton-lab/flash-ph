@@ -68,6 +68,10 @@ def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> 
 
     near_square, by_vertex = scaled[graph.near_rank], scaled[graph.rank]
 
+    # Each marked unordered pair occurs once. Count even the marks that
+    # failed the cutoff, since both directed slots are still present.
+    full = 2 * len(graph.order) == graph.n * (graph.n - 1)
+
     def triangles(rows, **options):
         launches = list(graph.by_width(rows))
 
@@ -76,7 +80,7 @@ def _settle(graph: Graph, faces: Tensor, begin: int, end: int, limit: float) -> 
                 kernels.lens[(len(order),)](
                     order, rows, scaled, graph.near, graph.near_rank, near_square, by_vertex,
                     exact[1:], *lookup, faces, found, out, capacity, cut, CENTRAL=_CENTRAL,
-                    MOST=_MOST, **options, **width)
+                    MOST=_MOST, FULL_ROWS=full, **options, **width)
         return emit(launch, 3, device, max(1 << 16, len(rows)))
 
     exact = torch.cat((squares.new_tensor([margin(d)]), squares))

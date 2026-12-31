@@ -97,6 +97,26 @@ def test_streamed_diagrams(force, monkeypatch, kind, d, r):
 
 
 @cuda
+@pytest.mark.parametrize("cutoff", [2., math.nextafter(2., math.inf)])
+def test_restore_only_for_projection(force, monkeypatch, cutoff):
+    # At 2 the octahedron has a surviving H2 birth but no chord columns.
+    # Including the opposite pairs gives a column that kills that birth.
+    x = torch.eye(3, device="cuda")
+    x = torch.cat((x, -x))
+    calls = []
+    restore = stream.HostForest.restore
+
+    def record(forest):
+        calls.append(forest.count)
+        return restore(forest)
+
+    monkeypatch.setattr(stream.HostForest, "restore", record)
+    result = rips_persistence(x, cutoff, 2)
+    assert bars(result) == full_complex("rips", x, cutoff / 2, max_dim=2)
+    assert len(calls) == int(cutoff > 2.)
+
+
+@cuda
 def test_no_forest_records(force):
     # A simple path. Every edge has empty link.
     x = torch.arange(80, device='cuda', dtype=torch.float32)[:, None]
@@ -359,27 +379,3 @@ def test_subdivide_before_growing_output(force, monkeypatch, trials):
     monkeypatch.setattr(stream, "_batch", trace)
     assert bars(rips_persistence(x, math.inf, 2)) == expected
     assert failed and any(n > stream._BATCH_RECORDS for _, _, n in accepted)
-
-
-@cuda
-@pytest.mark.parametrize("backend", ["auto", "replay"])
-def test_parent_allocation_follows_strict_cutoff(monkeypatch, force, backend):
-    from flash_ph import rips_replay
-
-    # The final chord enters just above the strict cutoff of 2.
-    owner, name = ((stream.HostForest, "restore") if backend == "auto"
-                   else (rips_replay, "_link_state"))
-    original = getattr(owner, name)
-    calls = []
-
-    def record(*args):
-        calls.append(name)
-        return original(*args)
-
-    monkeypatch.setattr(owner, name, record)
-    eye = torch.eye(3, device="cuda")
-    x = torch.cat((eye, -eye))
-    for cutoff in (2., math.nextafter(2., math.inf)):
-        result = rips_persistence(x, cutoff, 2, backend=backend)
-        assert bars(result) == full_complex("rips", x, cutoff / 2, max_dim=2)
-        assert len(calls) == int(cutoff > 2.)

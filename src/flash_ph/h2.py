@@ -17,25 +17,30 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
+import triton
 
-from flash_ph import h1, planner
+from flash_ph import certificates, h1, planner, rips_bits
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.edges import pair_squares
 from flash_ph.geometry import CellSearch as Search
 from flash_ph.graph import Graph, build
 from flash_ph.kernels import h2 as kernels
 from flash_ph.late import Late
+from flash_ph.planner import Strategy
 from flash_ph.rips_stream import HostForest, PackedTree
 
 # Initial space per column for pending triangles and output entries.
 _STACK = 128
+# Reissuing a small batch avoids filtering and merging the completed columns.
+# Limit such retries to 64 MiB of int64 stack entries.
+_FULL_RETRY = 1 << 23
 # Fewest tetrahedra in the first part of the second reduction.
 _FIRST = 512
-# A graph takes about this many times longer than for H1. The search for later triangles may
-# take as long as the next graph.
-_SEARCH = 16
 # Largest number of pairs for each edge of the graph if all of them are searched at once.
 _WHOLE = 32
+
+# Below this size, building only the usual short prefixes is inexpensive.
+_COVER_MIN = planner.COVER_MIN
 
 
 def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple[Tensor, Tensor]:
@@ -53,38 +58,81 @@ def number(graph: Graph, ends: Tensor, tree: Tensor, at: Tensor, value) -> tuple
     return triangles[order], size
 
 
+def _join_columns(pieces: list[Tensor], count: int) -> Tensor:
+    """Each column finished in exactly one sorted piece. Restore column order."""
+    if len(pieces) == 1:
+        return pieces[0]
+    # Empty columns have zero length. No two pieces can set the same interval.
+    begin, end = pieces[0].new_zeros((2, count))
+    for keys in pieces:
+        kernels.column_bounds[(triton.cdiv(len(keys), 256),)](
+            keys, begin, end, len(keys), BLOCK=256)
+    # The cumulative length gives each column's new exclusive end. Its
+    # displacement is the same at every position in the original interval.
+    shift = (end - begin).cumsum(0) - end
+    result = pieces[0].new_empty(sum(map(len, pieces)))
+    for keys in pieces:
+        kernels.place_columns[(triton.cdiv(len(keys), 256),)](
+            keys, shift, result, len(keys), BLOCK=256)
+    return result
+
+
 def _flow(graph: Graph, ends: Tensor, search: Search, cells: Tensor) -> Tensor:
     """Boundaries of tetrahedra as keys ``column << 32 | triangle``, without parents.
 
-    If any column runs out of space, repeat with twice the stack.
+    Double the stack on overflow. For large retries, keep completed columns
+    and only restart the columns whose stacks filled.
     """
     packed = isinstance(search.tree, PackedTree)
     tree, high = search.tree if packed else (search.tree, None)
-    size, begin = max(4, _STACK), 0
-    done = [ends.new_empty(0, dtype=torch.long)]
-    while begin < len(cells):
-        part = cells[begin:begin + max(1, h1._MAX_ENTRIES // size)]
-        stack = ends.new_zeros((len(part), size), dtype=torch.long)
-        lost = ends.new_zeros(1)
-        kernels.flow[(len(part),)](
-            part, ends, search.root, search.start, tree, high, *graph.lookup(), stack, size,
-            lost, LOOKUP=len(graph.table) > 0, num_warps=1)
-        status = int(lost)
-        if status > 1:
-            raise RuntimeError("H2 gradient is inconsistent, please report this input")
-        if status:
-            del stack
-            size *= 2
-            if size >= 1 << 31:
-                raise MemoryError("Too many entries in one H2 boundary")
-        else:
-            # The next batch and the sort may each need another large buffer.
+    first = max(4, _STACK)
+    batch = max(1, h1._MAX_ENTRIES // first)
+    done = []
+    for begin in range(0, len(cells), batch):
+        group = cells[begin:begin + batch]
+        pending = [(None, first)]
+        pieces = []
+        while pending:
+            ids, size = pending.pop()
+            part = group if ids is None else group[ids]
+            stack = ends.new_zeros((len(part), size), dtype=torch.long)
+            lost = ends.new_zeros(len(part) + 1)
+            kernels.flow[(len(part),)](
+                part, ends, search.root, search.start, tree, high, *graph.lookup(), ids, stack, size,
+                lost, LOOKUP=len(graph.table) > 0, num_warps=1)
+            status = int(lost[0])
+            if status > 1:
+                raise RuntimeError("H2 gradient is inconsistent, please report this input")
+            if status:
+                larger = 2 * size
+                if larger >= 1 << 31:
+                    raise MemoryError("Too many entries in one H2 boundary")
+                if len(part) == 1 or len(part) * larger <= min(_FULL_RETRY, h1._MAX_ENTRIES):
+                    del stack
+                    pending.append((ids, larger))
+                    continue
+                failed = lost[1:].nonzero()[:, 0]
+                retry = failed if ids is None else ids[failed]
+                limit = max(1, h1._MAX_ENTRIES // larger)
+                pending.extend((chunk, larger) for chunk in retry.split(limit))
+                if len(failed) == len(part):
+                    del stack
+                    continue
+                # A failed column may already have written terminal faces.
+                stack.index_fill_(0, failed, 0)
             keys = stack[stack < 0]
             del stack
-            done.append((begin << 32) + cancel_pairs(keys.bitwise_not_()))
+            if len(keys):
+                keys = cancel_pairs(keys.bitwise_not_())
+                if len(keys):
+                    pieces.append(keys)
             del keys
-            begin += len(part)
-    return torch.cat(done)
+        if pieces:
+            done.append(_join_columns(pieces, len(group)).add_(begin << 32))
+            pieces.clear()
+    if not done:
+        return ends.new_empty(0, dtype=torch.long)
+    return done[0] if len(done) == 1 else torch.cat(done)
 
 
 def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor):
@@ -99,8 +147,7 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
     starts = torch.ones_like(search.edges.value, dtype=torch.bool)
     starts[pairs.killer[pairs.killer >= 0]] = False
     births = starts.nonzero()[:, 0]
-    # _killers only requests projected columns when both axes are nonempty.
-    if isinstance(search.tree, HostForest) and len(births) and len(search.cells):
+    if isinstance(search.tree, HostForest):
         # An intermediate prefix still needs length and near for the late search.
         # On the last graph free them before restoring the parent records.
         del pairs
@@ -108,7 +155,9 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
             graph.length = graph.length.new_empty(0)
             graph.near = ends.new_empty(0)
         search = search._replace(edges=search.edges._replace(faces=ends.new_empty(0)))
-        search = search._replace(tree=search.tree.restore())
+        # _killers never projects a column if either dimension is empty.
+        if len(births) and len(search.cells):
+            search = search._replace(tree=search.tree.restore())
 
     def columns(begin, end):
         boundary = _flow(graph, ends, search, search.cells[begin:end])
@@ -132,13 +181,18 @@ def _killers(births: Tensor, rows: int, count: int, columns, *, compact=False) -
 
 def _settled(late: Late, graph: Graph, limit: float) -> bool:
     """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
-    kind, n, E = late.kind, late.n, len(graph.length)
-    pairs = n * (n - 1) // 2
-    few = kind.lune and pairs <= min(planner.LARGE_PAIRS, _WHOLE * E, planner.edge_budget(late.points))
-    most = 2 * pairs if few else _SEARCH * planner.blocks_for(4 * E, n)
-    found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
-    if found is not None or not few:
-        return found is not None and not len(found[1])
+    kind, E = late.kind, len(graph.length)
+    plan = planner.h2_suffix(late, E, _WHOLE)
+    found = h1._beyond(graph, limit, late, plan.blocks, kind.critical_triangles)
+    if found is not None:
+        return not len(found[1])
+    if not plan.whole_graph:
+        if plan.check_links:
+            try:
+                return rips_bits.connected_suffix(late.points, E, limit)
+            except torch.cuda.OutOfMemoryError:
+                pass
+        return False
     # On closed surfaces, the links of long pairs are wide and have no centre. Then the search
     # for H1 in a graph of all pairs is faster, with rows of bits. Later edges must have the
     # order in which the critical ones were found, by float64 squares. It differs for equal ones.
@@ -152,23 +206,57 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     return not (triangles[:, 0] >= E).any()
 
 
-def h0_h1_h2(late: Late) -> tuple[Tensor, Tensor, Tensor]:
+def _covered_diagrams(graph: Graph, prefix: Late) -> tuple[Tensor, Tensor, Tensor]:
+    """Reduce a certified prefix with no remaining critical edges."""
+    tail = graph.order.new_empty((0, 2))
+    return _reduce(graph, prefix.cutoff, prefix, tail, graph.length.new_empty(0))
+
+
+def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 and H2 bars.
 
     Beside the rules for ``h1.py``, ``late.kind`` has a search ``tetrahedra``.
     """
+    # Direct callers include the adaptive subsample and sparse Replay fallback.
+    plan = planner.strategy(late, 2, unbounded=False, prefer_prefix=prefer_prefix,
+                            cover_min=_COVER_MIN)
+    return solve(late, plan)
+
+
+def solve(late: Late, plan: Strategy) -> tuple[Tensor, Tensor, Tensor]:
+    """Run a prepared H2 search. Every extension retains the original cutoff."""
     kind, points, cutoff = late.kind, late.points, late.cutoff
-    if not kind.lune and late.d < 3:
+    if plan is Strategy.PLANAR_CECH:
         # A union of balls in the plane has no H2.
         merges, first = h1.h0_h1(late)
         return merges, first, first[:0]
-    limit, tail, square, lengths, graph = planner.initial_graph(late)
+    if plan in (Strategy.RIPS_COVER, Strategy.CECH_COVER):
+        result = certificates.try_prefix(late, _covered_diagrams)
+        if result is not None:
+            return result
+    # Even a modest suffix can supply many candidate tetrahedra. Keep the
+    # sampled prefix only for unbounded higher-dimensional Čech H2. The
+    # usual search below must still prove that the suffix can be skipped.
+    prefer_prefix = plan is Strategy.DENSE_CECH_H2
+    if prefer_prefix:
+        limit, tail, square, lengths, graph = planner.initial_graph(late, prefer_prefix=True)
+    else:
+        limit, tail, square, lengths, graph = planner.initial_graph(late)
     while True:
         graph = graph or planner.build_h2_graph(kind, points, limit)
         result = _reduce(graph, limit, late, tail, kind.value(square))
         alive = result[2][result[2][:, 1].isinf(), 0]
-        if limit == cutoff or not len(alive) and _settled(late, graph, limit):
+        if limit == cutoff:
             return result
+        if not len(alive):
+            try:
+                if _settled(late, graph, limit):
+                    return result
+            except torch.cuda.OutOfMemoryError:
+                # The optional suffix proof holds the prefix in memory.
+                # Treat an allocation failure as an inconclusive proof.
+                if not prefer_prefix or late.n * (late.n - 1) // 2 > planner.LARGE_PAIRS:
+                    raise
         # Budget the next graph after releasing the previous adjacency.
         edge_count = len(graph.length)
         graph = None

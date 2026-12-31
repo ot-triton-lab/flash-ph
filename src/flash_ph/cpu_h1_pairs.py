@@ -78,14 +78,10 @@ def _lookup_face_ranks(
 
     Returns
     -------
-    face_ranks : (T, 3) int32 — face edge ranks, sorted ascending per row
+    face_ranks : (T, 3) int32 — ranks of the three edges of each triangle
     """
     T = tri_v0.shape[0]
     E = edge_i.shape[0]
-    device = tri_v0.device
-
-    if T == 0:
-        return torch.empty(0, 3, dtype=torch.int32, device=device)
 
     # Pack edge endpoints as unique int64 keys
     edge_key = edge_i.long() * n + edge_j.long()
@@ -103,7 +99,8 @@ def _lookup_face_ranks(
     # Map sorted position → original edge rank
     face_ranks_flat = sort_perm[positions].to(torch.int32)
 
-    return face_ranks_flat.reshape(T, 3).sort(dim=1).values
+    # The CSR pass sorts all incidences by edge and triangle in one step.
+    return face_ranks_flat.reshape(T, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -111,37 +108,11 @@ def _lookup_face_ranks(
 # ---------------------------------------------------------------------------
 
 def _build_cofacet_csr_h1(
-    face_ranks: Tensor, tri_global_rank: Tensor, E: int, T: int,
-    device: torch.device,
+    face_ranks: Tensor, tri_global_rank: Tensor, E: int,
 ) -> tuple[Tensor, Tensor]:
-    """Build edge → triangle cofacet CSR.
-
-    For each edge (column), lists the global ranks of triangles containing
-    that edge, sorted ascending within each edge.
-
-    Parameters
-    ----------
-    face_ranks : (T, 3) int32 — face edge ranks per triangle
-    tri_global_rank : (T,) int32 — global rank of each triangle
-    E : int — number of edges
-    T : int — number of triangles
-
-    Returns
-    -------
-    cofacet_offsets : (E+1,) int32 — CSR pointers
-    cofacet_ranks : (3*T,) int32 — triangle global ranks, sorted per edge
-    """
-    if T == 0:
-        return (torch.zeros(E + 1, dtype=torch.int32, device=device),
-                torch.empty(0, dtype=torch.int32, device=device))
-
-    # Expand: 3 entries per triangle (edge_rank, triangle_global_rank)
-    tri_idx = torch.arange(T, device=device).unsqueeze(1).expand(-1, 3)
-    tri_idx = tri_idx.reshape(-1)
-    edge_flat = face_ranks.reshape(-1).long()
-    # Sort by edge, then by triangle.
-    key = (edge_flat << 32 | tri_global_rank[tri_idx]).sort().values
-    del tri_idx, edge_flat
+    """Group each triangle under its three edges, in triangle rank order."""
+    device = face_ranks.device
+    key = ((face_ranks.long() << 32) | tri_global_rank[:, None]).flatten().sort().values
     cofacet_data = (key & 0xFFFFFFFF).to(torch.int32)
     offsets = torch.searchsorted(
         key, torch.arange(E + 1, device=device) << 32).to(torch.int32)
@@ -174,7 +145,7 @@ def _apparent_pivots(
     parent_face = torch.searchsorted(
         cofacet_offsets[1:].long(), entry_idx, right=True,
     )
-    face_ranks_expanded = col_ranks[parent_face].clone()
+    face_ranks_expanded = col_ranks[parent_face]
     face_ranks_expanded[skip_mask[parent_face]] = -1
 
     cof_max_face = torch.full((total,), -1, dtype=torch.int32, device=dev)
@@ -210,7 +181,6 @@ def _prepare_numba_state(
     cofacet_offsets: Tensor,
     cofacet_ranks: Tensor,
     skip_mask: Tensor,
-    rank_to_filt: Tensor,
     cof_max_face: Tensor,
     is_apparent: Tensor,
 ):
@@ -233,7 +203,6 @@ def _prepare_numba_state(
     off_np = cofacet_offsets.cpu().to(torch.int32).numpy()
     cof_np = cofacet_ranks.cpu().to(torch.int32).numpy()
     skip_np = extended_skip.cpu().numpy().astype(np.bool_)
-    r2f_np = rank_to_filt.cpu().float().numpy()
     cmf_np = cof_max_face.cpu().to(torch.int32).numpy()
 
     # Apparent pair indices for pool prepopulation
@@ -251,7 +220,7 @@ def _prepare_numba_state(
     hm_vals = np.full(hm_cap, np.int64(-1))
 
     # Pool sizing
-    total_cofacets = int(off_np[K]) if K > 0 else 0
+    total_cofacets = int(off_np[-1])
     pool_cap = min(max(total_cofacets * 2, K * 16, 100000), MAX_POOL_ENTRIES)
     pool_data = np.empty(pool_cap, dtype=np.int32)
     piv_start = np.empty(K, dtype=np.int64)
@@ -264,7 +233,7 @@ def _prepare_numba_state(
         pool_data, piv_start, piv_length, 0, 0,
     )
 
-    return (col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
+    return (col_np, off_np, cof_np, skip_np, cmf_np,
             hm_keys, hm_vals, hm_cap,
             pool_data, piv_start, piv_length, pool_ptr, num_piv)
 
@@ -274,19 +243,19 @@ def _prepare_numba_state(
 # ---------------------------------------------------------------------------
 
 def _reduce_full(
-    col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
+    col_np, off_np, cof_np, skip_np, cmf_np,
     hm_keys, hm_vals, hm_cap,
     pool_data, piv_start, piv_length, pool_ptr, num_piv,
-    return_all_pairs=False,
 ):
-    """Run full Numba reduction without budget monitoring."""
+    """Process edge ranks in reverse. Simplex queries keep zero-length pairs."""
     from flash_ph.cpu_cohomology import reduce_columns
-    col_order = np.argsort(col_np)[::-1].copy()
+    # col_np is the identity permutation. No filtration values are needed.
+    col_order = np.arange(len(col_np) - 1, -1, -1, dtype=np.intp)
     pb, pd, eb, _, _, _ = reduce_columns(
-        col_np, off_np, cof_np, skip_np, r2f_np, cmf_np,
+        col_np, off_np, cof_np, skip_np, None, cmf_np,
         hm_keys, hm_vals, hm_cap,
         pool_data, piv_start, piv_length, pool_ptr, num_piv,
-        col_order, return_all_pairs=return_all_pairs,
+        col_order, return_all_pairs=True,
     )
     return (pb, pd, eb)
 
@@ -302,9 +271,10 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
     on the triangle count, so host memory is the only bound.
     """
     E, device = filt.edge_i.numel(), filt.edge_i.device
-    triangles, tri_max_rank, tri_sort_perm = _ranked_triangles(
+    triangles, max_rank, tri_sort_perm = _ranked_triangles(
         filt, max_triangles=torch.iinfo(torch.int64).max)
-    T = tri_max_rank.numel()
+    del max_rank
+    T = tri_sort_perm.numel()
     forest = torch.zeros(E, dtype=torch.bool, device=device)
     forest[mst_idx] = True
     if T == 0:
@@ -317,11 +287,7 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
     face_ranks = _lookup_face_ranks(*triangles, filt.edge_i, filt.edge_j, filt.n)
     tri_global_rank = torch.empty(T, dtype=torch.int32, device=device)
     tri_global_rank[tri_sort_perm] = torch.arange(T, dtype=torch.int32, device=device) + E
-    cofacet_offsets, cofacet_ranks = _build_cofacet_csr_h1(
-        face_ranks, tri_global_rank, E, T, device,
-    )
-    length = filt.edge_dist
-    rank_to_filt = torch.cat([length, length[tri_max_rank[tri_sort_perm].long()]])
+    cofacet_offsets, cofacet_ranks = _build_cofacet_csr_h1(face_ranks, tri_global_rank, E)
     col_ranks = torch.arange(E, dtype=torch.int32, device=device)
     cof_max_face, is_apparent, ap_deaths = _apparent_pivots(
         col_ranks, cofacet_offsets, cofacet_ranks, forest, E + T,
@@ -329,8 +295,8 @@ def h1_simplex_pairs(filt: RipsFiltration, mst_idx: Tensor) -> SimplexPairs:
     births, deaths, essential = (
         torch.from_numpy(a).to(device) for a in _reduce_full(*_prepare_numba_state(
             col_ranks, cofacet_offsets, cofacet_ranks,
-            forest, rank_to_filt, cof_max_face, is_apparent,
-        ), return_all_pairs=True)
+            forest, cof_max_face, is_apparent,
+        ))
     )
     births = torch.cat((col_ranks[is_apparent], births))
     deaths = torch.cat((ap_deaths, deaths))

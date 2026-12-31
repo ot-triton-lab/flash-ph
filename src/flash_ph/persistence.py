@@ -9,13 +9,13 @@ import torch
 from torch import Tensor
 
 from flash_ph import giotto
+from flash_ph._limits import H2_VERTEX_BITS as _VERTEX_PACK_BITS
 from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import spanning_forest
 from flash_ph.rips import (
     RipsFiltration, _as_points, _edge_vertices, _validate_cutoff, rips_filtration, sorted_edges,
 )
 
-_VERTEX_PACK_BITS = 16
 _VALID_BACKENDS = ("auto", "gpu", "giotto", "replay")
 
 
@@ -31,7 +31,8 @@ def _prepare_rips_points(points, max_dim, *, auto=False):
     if max_dim == 2 and points.is_cuda and not auto and (
             points.shape[0] >= (1 << _VERTEX_PACK_BITS)):
         raise ValueError(
-            f"This CUDA H2 query requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
+            f"This CUDA H2 query requires n < {1 << _VERTEX_PACK_BITS} "
+            f"({_VERTEX_PACK_BITS}-bit vertex packing), "
             f"got n={points.shape[0]}. Automatic diagrams of points on CUDA have no such limit."
         )
     return points
@@ -98,8 +99,9 @@ def rips_persistence(
     -----
     - Diagrams are computed without autograd, including for gradient-tracked inputs.
     - Coefficients: Z/2Z
-    - Metric: Euclidean, computed in float64 from float32 coordinates and
-      rounded once to float32
+    - Metric: Euclidean, computed in float64 from float32 coordinates.
+      For small clouds with a distant point, auto may refine the displayed
+      merge length on the host. Cutoff tests still use float64 lengths.
     - Filtration: strict ``< max_edge_length``
     - Output: ``(birth, death)`` float32, ``inf`` for essential features
     """
@@ -129,6 +131,13 @@ def rips_persistence(
             torch.empty(0, 2, dtype=torch.float32, device=device)
             for _ in range(max_dim)
         ]
+
+    if backend == "auto":
+        from flash_ph._remote import combine, separated
+
+        split = separated(points, max_edge_length, max_dim, cech=False)
+        if split is not None:
+            return combine(points, split, lambda x: rips_persistence(x, max_edge_length, max_dim))
 
     if backend == "replay":
         from flash_ph.automatic import diagrams
@@ -205,7 +214,9 @@ def cech_persistence(
     Without a radius, or with a large one, the shortest pairs usually suffice for H1.
     H2 needs all pairs up to its last death, and lists of their common neighbours.
 
-    Squared lengths are float64 sums. Values that differ by less than their rounding
+    For small clouds with one very distant point, the solver can compute its
+    incident events on the host with integer arithmetic near a rounding boundary.
+    Other squared lengths use float64. Values that differ by less than their rounding
     error may change their order, also with the cutoff.
     """
     radius = _validate_cutoff(max_radius, "max_radius")
@@ -213,13 +224,19 @@ def cech_persistence(
     points = _as_points(points)
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")
+    from flash_ph._remote import combine, separated
+
+    split = separated(points, radius, max_dim, cech=True)
+    if split is not None:
+        return combine(points, split, lambda x: cech_persistence(x, radius, max_dim))
+
     from flash_ph.cech import Cech
     from flash_ph.automatic import diagrams
 
     # Repeated points meet at radius 0, also if this square underflows.
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
     with torch.cuda.device(points.device):
-        return diagrams(Cech, points, cutoff, max_dim)
+        return diagrams(Cech, points, cutoff, max_dim, prefer_prefix=radius == float("inf"))
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:

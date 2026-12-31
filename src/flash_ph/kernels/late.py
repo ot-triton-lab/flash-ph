@@ -237,6 +237,39 @@ def lunes_with_centre(
 
 
 @triton.jit
+def point_squares(X, p, x, on, n, d):
+    """Squared distances from p to a block of points x, in axis order."""
+    total = tl.zeros(x.shape, tl.float32)
+    for k in range(d):
+        axis = X + k.to(tl.int64) * n
+        delta = tl.load(axis + x, on, 0.0) - tl.load(axis + p)
+        total += delta * delta
+    return total
+
+
+@triton.jit
+def neighbour_products(X, p, s, on, q, use, n, d, y=None):
+    """Products of s - p with q - p and optionally y - p, and squares of s - p.
+
+    The 32 candidate neighbours s index the rows. The 32 edges pq and
+    their optional witnesses y index the columns. Only Rips needs both
+    products to check whether the witness sees the whole link.
+    """
+    inner = tl.zeros([32, 32], tl.float32)
+    other = tl.zeros([32, 32], tl.float32)
+    own = tl.zeros([32], tl.float32)
+    for k in range(d):
+        axis = X + k.to(tl.int64) * n
+        origin = tl.load(axis + p)
+        delta = tl.load(axis + s, on, 0.0) - origin
+        own += delta * delta
+        inner += delta[:, None] * (tl.load(axis + q, use, 0.0) - origin)[None, :]
+        if y is not None:
+            other += delta[:, None] * (tl.load(axis + y, use, 0.0) - origin)[None, :]
+    return inner, other, own
+
+
+@triton.jit
 def later_pairs(
     X, LEFT, COUNT, CAPACITY, LIST, NEAR, START, STOP, n, d, error, most, SAMPLE, begin, end, cut,
     OWNER: tl.constexpr, LUNE: tl.constexpr, NEAR_STEPS: tl.constexpr,
@@ -252,11 +285,7 @@ def later_pairs(
     lane = tl.arange(0, 32)
     q = tl.load(LIST + 2 * tl.program_id(0) + 1) * 32 + lane
     left = (p < q) & (q < n)
-    L = tl.zeros([32], tl.float32)
-    for k in range(d):
-        axis = X + k.to(tl.int64) * n
-        delta = tl.load(axis + q, left, 0.0) - tl.load(axis + p)
-        L += delta * delta
+    L = point_squares(X, p, q, left, n, d)
     left = left & (L >= begin * (1 - error)) & (L < end * (1 + error))
     for part in tl.static_range(NEAR_STEPS + SAMPLE_STEPS):
         if tl.max(left.to(tl.int32), 0) > 0:
@@ -267,14 +296,7 @@ def later_pairs(
             else:
                 s = tl.load(SAMPLE + 32 * (part - NEAR_STEPS) + lane)
                 on = s != p
-            inner = tl.zeros([32, 32], tl.float32)
-            own = tl.zeros([32], tl.float32)
-            for k in range(d):
-                axis = X + k.to(tl.int64) * n
-                origin = tl.load(axis + p)
-                delta = tl.load(axis + s, on, 0.0) - origin
-                own += delta * delta
-                inner += delta[:, None] * (tl.load(axis + q, left, 0.0) - origin)[None, :]
+            inner, _, own = neighbour_products(X, p, s, on, q, left, n, d)
             on = on[:, None] & (s[:, None] != q[None, :])
             rules, _ = settles(inner, own[:, None], L[None, :], cut, error, most, OWNER, LUNE)
             left = left & (tl.max((on & rules).to(tl.int32), 0) == 0)
@@ -353,6 +375,26 @@ def _squares(X, s, on, p, q, n, d, DT: tl.constexpr):
 
 
 @triton.jit
+def _block_squares(X, block, lane, p, q, n, d, SIZE: tl.constexpr, DT: tl.constexpr):
+    """Candidate points in a block, excluding the two endpoints of the edge."""
+    s = block * SIZE + lane
+    on = (s < n) & (s != p) & (s != q)
+    a, b = _squares(X, s, on, p, q, n, d, DT)
+    return s, on, a, b
+
+
+@triton.jit
+def _cross_squares(X, marked, s, on, n, d):
+    """Squared distances from the marked points to one block of candidates."""
+    total = tl.zeros([marked.shape[0], s.shape[0]], tl.float32)
+    for k in range(d):
+        axis = X + k.to(tl.int64) * n
+        t = tl.load(axis + marked)[:, None] - tl.load(axis + s, on, 0.0)[None, :]
+        total += t * t
+    return total
+
+
+@triton.jit
 def _square(X, p, q, n, d, DT: tl.constexpr):
     total = tl.full([], 0.0, DT)
     for k in range(d):
@@ -384,6 +426,14 @@ def _far(X, CENTRE, RADIUS, first, length, p, q, n, d, blocks, error, LUNE: tl.c
 @triton.jit
 def _key(i, j, n):
     return tl.minimum(i, j).to(tl.int64) * n + tl.maximum(i, j)
+
+
+@triton.jit
+def _earlier_sides(on, p, q, s, n, L, a, b):
+    """Both ps and qs must precede pq, breaking squared-length ties by endpoint key."""
+    own = _key(p, q, n)
+    on = on & ((a < L) | ((a == L) & (_key(p, s, n) < own)))
+    return on & ((b < L) | ((b == L) & (_key(q, s, n) < own)))
 
 
 @triton.jit
@@ -431,15 +481,11 @@ def witnesses(
         near = near & (~alone | (first + lane == nearest))
         pick, _, low = least(far, lane, near, near)
         while low < 3e38:
-            s = (first + pick) * SIZE + lane
-            on = (s < n) & (s != p) & (s != q)
-            a, b = _squares(Y, s, on, p, q, n, d, DT)
+            s, on, a, b = _block_squares(Y, first + pick, lane, p, q, n, d, SIZE, DT)
             total = a + b
             if LUNE:
                 if EXACT:
-                    own = _key(p, q, n)
-                    on = on & ((a < L) | ((a == L) & (_key(p, s, n) < own)))
-                    on = on & ((b < L) | ((b == L) & (_key(q, s, n) < own)))
+                    on = _earlier_sides(on, p, q, s, n, L, a, b)
                 else:
                     # Points that are too close to tell come last.
                     on = on & (tl.maximum(a, b) <= L * (1 + margin))
@@ -515,16 +561,10 @@ def link_parts(
                 X, CENTRE, RADIUS, first, length, p, q, n, d, blocks, error, True, SIZE)
             pick, _, low = least(far, lane, near, near)
             while low < 3e38:
-                s = (first + pick) * SIZE + lane
-                on = (s < n) & (s != p) & (s != q)
-                a, b = _squares(X, s, on, p, q, n, d, tl.float32)
+                s, on, a, b = _block_squares(X, first + pick, lane, p, q, n, d, SIZE, tl.float32)
                 on = on & (tl.maximum(a, b) <= L * (1 + margin))
                 sure = on & (tl.maximum(a, b) < clear)
-                away = tl.zeros([K, SIZE], tl.float32)
-                for k in range(d):
-                    axis = X + k.to(tl.int64) * n
-                    t = tl.load(axis + marked)[:, None] - tl.load(axis + s, on, 0.0)[None, :]
-                    away += t * t
+                away = _cross_squares(X, marked, s, on, n, d)
                 sees = (away < clear) & on[None, :] & (slot < used)[:, None]
                 left = on & (tl.max(sees.to(tl.int32), 0) == 0)
                 total = tl.where(left & sure, a + b, float("inf"))
@@ -668,9 +708,7 @@ def late_triangles(
         near = near & valid
         pick, _, low = least(far, lane, near, near)
         while low < 3e38:
-            s = (first + pick) * SIZE + lane
-            on = (s < n) & (s != p) & (s != q)
-            a, b = _squares(X, s, on, p, q, n, d, tl.float32)
+            s, on, a, b = _block_squares(X, first + pick, lane, p, q, n, d, SIZE, tl.float32)
             ruled = tl.maximum(ruled, tl.max(tl.where(on, widest(L, a, b, error), 0.0), 0))
             part = tl.reshape(tl.where(on, a + b, 3e18), [SIZE // K, K])
             value = tl.min(part, 0)
@@ -684,15 +722,7 @@ def late_triangles(
 
     if ruled <= bound:
         use = best < 2 * L
-        wp = tl.zeros([K], tl.float32)
-        wq = tl.zeros([K], tl.float32)
-        for k in range(d):
-            axis = X + k.to(tl.int64) * n
-            y = tl.load(axis + w)
-            t = y - tl.load(axis + p)
-            wp += t * t
-            t = y - tl.load(axis + q)
-            wq += t * t
+        wp, wq = _squares(X, w, True, p, q, n, d, tl.float32)
         wp = tl.where(use, wp, 0.0)[:, None]
         wq = tl.where(use, wq, 0.0)[:, None]
         base = _ball(L, wp, wq, margin, UP=True)
@@ -721,9 +751,8 @@ def late_triangles(
                 near = near & valid
                 pick, _, low = least(far, lane, near, near)
                 while low < 3e38:
-                    r = (first + pick) * SIZE + lane
-                    ok = (r < n) & (r != p) & (r != q)
-                    b, a = _squares(X, r, ok, p, q, n, d, tl.float32)
+                    r, ok, b, a = _block_squares(
+                        X, first + pick, lane, p, q, n, d, SIZE, tl.float32)
                     ok = ok & (a <= L * (1 + margin)) & (b <= L * (1 + margin))
                     ok = ok & (a + b >= L * (1 - margin))
                     a = tl.where(ok, a, 1.0)
@@ -732,11 +761,7 @@ def late_triangles(
                     ok = ok & (limit < cut)
                     ok = ok & (_ball(L, a, b, margin, UP=True) / L * (1 + 1e-6) - 1 >= ruled)
                     if tl.max(ok.to(tl.int32), 0) > 0:
-                        wr = tl.zeros([K, SIZE], tl.float32)
-                        for k in range(d):
-                            axis = X + k.to(tl.int64) * n
-                            t = tl.load(axis + w)[:, None] - tl.load(axis + r, ok, 0.0)[None, :]
-                            wr += t * t
+                        wr = _cross_squares(X, w, r, ok, n, d)
                         pair = use[:, None] & ok[None, :]
                         wr = tl.where(pair, wr, 0.0)
                         if INNER:
@@ -754,17 +779,11 @@ def late_triangles(
                         ball = ball_value(longest, to_p, to_q)
                         ok = ok & (ball < tl.load(LIMITS))
                         ok = ok & (to_p + to_q >= longest * tl.load(LIMITS + 1))
-                        own = _key(p, q, n)
-                        ok = ok & ((to_p < longest) | (to_p == longest) & (_key(p, r, n) < own))
-                        ok = ok & ((to_q < longest) | (to_q == longest) & (_key(q, r, n) < own))
+                        ok = _earlier_sides(ok, p, q, r, n, longest, to_p, to_q)
                         if INNER:
                             append(OUT, COUNT, CAPACITY, ok, e, r)
                         elif listing:
-                            to_y = tl.zeros([SIZE], tl.float32)
-                            for k in range(d):
-                                axis = X + k.to(tl.int64) * n
-                                t = tl.load(axis + r, ok, 0.0) - tl.load(axis + y)
-                                to_y += t * t
+                            to_y = point_squares(X, y, r, ok, n, d)
                             cover = (earliest < ball) | ((earliest == ball) & (y < r))
                             cover = cover & (_ball(b, yp, to_y, margin, UP=True) < limit)
                             cover = cover & (_ball(a, yq, to_y, margin, UP=True) < limit)

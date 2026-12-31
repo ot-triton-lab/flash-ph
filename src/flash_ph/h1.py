@@ -32,9 +32,6 @@ from flash_ph.graph import Graph
 from flash_ph.kernels import gradient as kernels
 from flash_ph.late import Late, TooMany, emit
 
-# For small inputs, try a short search for late triangles first.
-_FEW = 1 << 14
-_QUICK = 1 << 21
 # Fewest late triangles in the first part whose boundaries are computed.
 _SOME = 1 << 12
 # Entries for one triangle in the program that computes boundaries, a power of two from 4 on,
@@ -235,7 +232,29 @@ def _extend(
     return pairs
 
 
-def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
+def covered_diagrams(graph: Graph, prefix: Late) -> tuple[Tensor, Tensor]:
+    """Reduce a certified Čech prefix with no critical tail."""
+    search = prefix.kind.search(graph, prefix.cutoff, len(graph.length) + 1)
+    tail = graph.order.new_empty((0, 2))
+    pairs = pair_edges(graph, tail, graph.length.new_empty(0), search)
+    return pairs.merges, intervals(pairs.birth, pairs.killer, pairs.value)
+
+
+def unbounded_rips_3d(late: Late) -> tuple[Tensor, Tensor]:
+    """Try a wider first graph to avoid having to search a second one."""
+    target = planner.rips_trial_size(late)
+    if target is not None:
+        try:
+            # The quantile can overshoot, especially on a large tie group.
+            # Keep any cached work for this attempt out of the fallback.
+            return h0_h1(late.until(late.cutoff), first_pairs=target)
+        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
+            # Leave the exception frame before retrying the ordinary plan.
+            pass
+    return h0_h1(late)
+
+
+def h0_h1(late: Late, *, first_pairs: int | None = None) -> tuple[Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 bars.
 
     ``late`` has the points and the cutoff, and searches pairs that a graph leaves out.
@@ -252,7 +271,10 @@ def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
     - ``shortest``, the least square of the longest edge of a triangle by its value.
     """
     kind, cutoff = late.kind, late.cutoff
-    limit, tail, tail_square, lengths, graph = planner.initial_graph(late)
+    if first_pairs is None:
+        limit, tail, tail_square, lengths, graph = planner.initial_graph(late)
+    else:
+        limit, tail, tail_square, lengths, graph = planner.initial_graph(late, first_pairs=first_pairs)
     while True:
         graph = graph or planner.build_graph(kind, late.points, limit)
         E = len(graph.length)
@@ -261,7 +283,8 @@ def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
         if limit == cutoff or pairs.done():
             break
         # Few points get a short search for the triangles that end the other classes first.
-        found = late.n <= _FEW and _extend(pairs, graph, limit, (cutoff,), late, tail, _QUICK)
+        found = late.n <= planner.QUICK_POINTS and _extend(
+            pairs, graph, limit, (cutoff,), late, tail, planner.QUICK_BLOCKS)
         if not found:
             stops, most, longer = planner.h1_extension(late, pairs, E, limit, lengths, h0_h1)
             found = _extend(pairs, graph, limit, stops, late, tail, most)

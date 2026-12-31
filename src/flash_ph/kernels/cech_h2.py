@@ -87,7 +87,8 @@ def _space(X, p, q, x, s, u, v, g, j, f, k, hit, scale, eps):
 
 @triton.jit
 def _blocked(X, p, q, s, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, size, scale,
-             x, u, g, f, lane, hit, i, eps, wide, LOOKUP: tl.constexpr, SPACE: tl.constexpr):
+             x, u, g, f, lane, hit, i, eps, wide, NEAR, PARTNER,
+             LOOKUP: tl.constexpr, SPACE: tl.constexpr):
     """Omit a base only if the edge witness s also works for its flow."""
     v = _entry(u, lane, i)
     j = _entry(g, lane, i)
@@ -114,7 +115,31 @@ def _blocked(X, p, q, s, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, si
         if least > wide:
             # These two points suffice as witnesses for every possible centre.
             keep = (lane == i) | (pair & (lower == least))
+        if PARTNER is not None:
+            # The second pass needs only the point producing the original least.
+            at = tl.min(tl.where(pair & (lower == least), lane, 2147483647), 0)
+            valid = (least > 0.) & (at < 2147483647)
+            z = tl.load(NEAR + tl.load(PTR + p) + tl.where(valid, at, 0), valid, -1)
+            tl.store(PARTNER + tl.program_id(0), z)
     return blocked & (g >= 0), keep
+
+
+@triton.jit
+def _probe3(X, p, q, x, valid, lane, L, LIMIT):
+    """Nominate one witness before looking up opposite edge ranks."""
+    # Same coordinate order and float64 arithmetic as pair_lengths.
+    # A miss costs a full scan. Only graph ranks and stored lengths
+    # in bases can actually settle the edge.
+    ax, ay, az = _vector(X, p, x)
+    bx, by, bz = _vector(X, q, x)
+    a = ax * ax + ay * ay + az * az
+    b = bx * bx + by * by + bz * bz
+    scale = 1. / L
+    _, g, f = _point(a * scale, b * scale)
+    eps = tl.load(LIMIT + 1)
+    wide = tl.minimum(0.5, tl.load(LIMIT) / L - 1)
+    possible = valid & (g < -eps) & (g * g - wide * f > 128 * eps)
+    return possible & (lane == tl.min(tl.where(possible, lane, 32), 0))
 
 
 @triton.jit
@@ -122,6 +147,7 @@ def bases(
     ORDER, ROWS, NEAR, NEAR_RANK, X, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     LIMIT, FACES, ROOT, START, SPAN, size, OUT, COUNT, capacity,
     WIDTH: tl.constexpr, LOOKUP: tl.constexpr, SPACE: tl.constexpr, PROBE: tl.constexpr,
+    PARTNER=None,
 ):
     """For one edge determine its witness and list possible bases pqx.
 
@@ -145,6 +171,9 @@ def bases(
         offset = tl.where(lane < 32, lane, (lane - 32) * (length // 32))
     at = tl.load(PTR + p) + offset
     x = tl.load(NEAR + at, valid, 0)
+    if PROBE and SPACE:
+        tl.static_assert(WIDTH == 32)
+        valid = _probe3(X, p, q, x, valid, lane, tl.load(LENGTH + e), LIMIT)
     px = tl.load(NEAR_RANK + at, valid, 0)
     L = tl.load(LENGTH + e)
     scale = 1. / L
@@ -196,7 +225,7 @@ def bases(
         if (s >= 0) & (tl.max(use.to(tl.int32), 0) > 0):
             skip, keep = _blocked(X, p, q, s, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks,
                                   steps, size, scale, x, u, g, f, lane, hit, i, eps, wide,
-                                  LOOKUP, SPACE)
+                                  NEAR, PARTNER, LOOKUP, SPACE)
             use = use & ~skip
             member = member & (keep | use)
         number = tl.sum(use.to(tl.int32), 0)
@@ -250,10 +279,131 @@ def _side(LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, x, y, on, LOOKUP:
 
 
 @triton.jit
+def _guarded(
+    LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, size,
+    p, q, s, x, z, L, left, right, scale, eps, cut, on,
+    u, g, f, v, j, k, a, D, A, LOOKUP: tl.constexpr, WITNESSES: tl.constexpr,
+):
+    """An extra exclusion for a base with the existing edge root deep inside.
+
+    Compute an upper bound on the height from the longest edge and x.
+    The first witness is s. The optional second test uses the same pair
+    that produced least. Its weighted vector need not itself be a vertex.
+    Only the real point s is used for the triangle's replacement in flow.
+    """
+    gap = 8192 * eps
+    aa = 1. - 2. * g
+    bb = 2. * tl.abs(u)
+    h = 4. - (aa - bb) * (aa - bb)
+    den = 4. * g * h - (aa + bb) * (aa + bb)
+    # On these bases the two shorter normalized squares are at least
+    # 1/2 up to rounding, so _slope cannot enter its short-side branch.
+    l, r = left * scale, right * scale
+    low = tl.minimum(l, r)
+    t = (tl.maximum(l, r) - 1.) + low
+    t = tl.minimum(tl.maximum(t, 0.), 2. * low)
+    slope = 2. * t / (4. * l * r - t * t)
+    domain = on & (g >= .25) & (g <= .5) & (bb <= aa) & (den >= 2.75)
+    domain = domain & (f > gap) & (D > gap) & (low >= .001)
+    root = domain & (A < -tl.maximum(gap, 3.814697265625e-6)) & (j - slope * a < -8. * eps)
+    cap = (4. * g * g * h) / tl.where(domain, den, 1.)
+    room = tl.maximum(cap * f - g * g, 0.)
+    extra = root & (A * A > room * D + gap)
+    if WITNESSES == 2:
+        todo = root & ~extra
+        if (z >= 0) & (tl.max(todo.to(tl.int32), 0) > 0):
+            pr = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, p, z, True, LOOKUP)
+            qr = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, q, z, True, LOOKUP)
+            sr = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, s, z, True, LOOKUP)
+            if (z != s) & (pr < size) & (qr < size) & (sr < size):
+                w, b, t2 = _point(tl.load(LENGTH + pr) * scale, tl.load(LENGTH + qr) * scale)
+                n = _dot(v, j, w, b, tl.load(LENGTH + sr) * scale)
+                d0, wa, wb = _weights(k, j, t2, b, n)
+                if (wa < -128 * eps) & (wb < -128 * eps) & (d0 > gap):
+                    alpha = wa / (wa + wb)
+                    beta = 1. - alpha
+                    G = alpha * j + beta * b
+                    F = alpha * alpha * k + (2. * alpha) * beta * n + beta * beta * t2
+                    ok = (alpha > 0.) & (alpha < 1.) & (F > gap) & (F <= 1.)
+                    if ok:
+                        zx = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                                   z, x, todo & (x != z), LOOKUP)
+                        valid = todo & (x != z) & (zx < size)
+                        c = _dot(w, b, u, g, tl.load(LENGTH + zx, valid, 0.) * scale)
+                        C = alpha * a + beta * c
+                        det = f * F - C * C
+                        power = G * f - g * C
+                        strict = (det > gap) & (power < -gap) & (power * power > room * det + gap)
+                        extra = extra | (valid & strict)
+    if tl.max(extra.to(tl.int32), 0) > 0:
+        # Leave every possible whole-neighbourhood repair on the original path.
+        value = ball_value(L, left, right)
+        above = (0.5 * tl.sqrt(value * (1 + eps))).to(tl.float32)
+        here = (0.5 * tl.sqrt(value)).to(tl.float32)
+        normal = (here >= 2.350988701644575e-38) & (here <= 8.507059173023462e37)
+        extra = extra & normal & (above == here) & (value < cut * (1 - eps))
+    return extra
+
+
+@triton.jit
+def filter_bases(
+    ORDER, ROWS, PARTNER, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, LIMIT,
+    FACES, ROOT, START, SPAN, MEMBERS, size,
+    WIDTH: tl.constexpr, LOOKUP: tl.constexpr, WITNESSES: tl.constexpr,
+):
+    """Update only the active markers, one small tile at a time on each edge.
+
+    Every originally active base is at its original slot, ahead of the
+    other members. Those slots continue to serve as witnesses for grow.
+    """
+    i = tl.program_id(0)
+    row = ROWS + 4 * tl.load(ORDER + i).to(tl.int64)
+    e = tl.load(row)
+    s = tl.load(ROOT + e)
+    count = tl.load(START + 2 * e + 1)
+    if (count > 0) & (s >= 0):
+        p = tl.load(row + 1)
+        q = tl.load(row + 2)
+        z = tl.full([], -1, tl.int32)
+        if WITNESSES == 2:
+            z = tl.load(PARTNER + i)
+        L = tl.load(LENGTH + e)
+        scale = 1. / L
+        left_s = tl.load(LENGTH + tl.load(FACES + 2 * e))
+        right_s = tl.load(LENGTH + tl.load(FACES + 2 * e + 1))
+        v, j, k = _point(left_s * scale, right_s * scale)
+        cut = tl.load(LIMIT)
+        eps = tl.load(LIMIT + 1)
+        start = tl.load(SPAN + 2 * e).to(tl.int64)
+        retained = count
+        lane = tl.arange(0, WIDTH)
+        for begin in range(0, count, WIDTH):
+            base = begin + lane
+            valid = base < count
+            rec = MEMBERS + 4 * (start + base)
+            x = tl.load(rec + 1, valid, 0)
+            left = tl.load(LENGTH + tl.load(rec + 2, valid, 0), valid, 0.)
+            right = tl.load(LENGTH + tl.load(rec + 3, valid, 0), valid, 0.)
+            u, g, f = _point(left * scale, right * scale)
+            sx = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, s, x,
+                       valid & (x != s), LOOKUP)
+            on = valid & (sx < size)
+            a = _dot(u, g, v, j, tl.load(LENGTH + sx, on, 0.) * scale)
+            D, A, _ = _weights(k, j, f, g, a)
+            extra = _guarded(
+                LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, size, p, q, s, x, z, L,
+                left, right, scale, eps, cut, on, u, g, f, v, j, k, a, D, A, LOOKUP, WITNESSES)
+            tl.store(rec, -1, extra)
+            retained -= tl.sum(extra.to(tl.int32), 0)
+        tl.store(START + 2 * e + 1, retained)
+
+
+@triton.jit
 def grow(
     ORDER, AT, MEMBERS, SPAN, START, TREE, ROOT, ENDS, X, d,
     LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     LIMIT, size, OUT, COUNT, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
+    FILTERED: tl.constexpr = False,
 ):
     """Find an inner point of pqx and try fourth vertices y, one base per program.
 
@@ -281,7 +431,13 @@ def grow(
     parent = tl.full([], -1, tl.int32)
     start = tl.load(SPAN + 2 * e).to(tl.int64)
     stop = start + tl.load(SPAN + 2 * e + 1)
-    tl.store(START + 2 * e, i, at == start)
+    if FILTERED:
+        # AT is increasing in member position, even if ORDER visits it
+        # out of order. Previous spans end before this span starts.
+        first = tl.load(AT + i - 1, i > 0, -1) < start
+    else:
+        first = at == start
+    tl.store(START + 2 * e, i, first)
     lane = tl.arange(0, WIDTH)
     for base in range(start, stop, WIDTH):
         pos = base + lane

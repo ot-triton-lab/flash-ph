@@ -14,6 +14,7 @@ have a parent. ALGORITHM.md has the proofs and the margins for rounding.
 from __future__ import annotations
 
 from itertools import combinations
+import math
 
 import torch
 from torch import Tensor
@@ -25,6 +26,22 @@ from flash_ph.graph import Graph
 from flash_ph.h2 import Search, number
 from flash_ph.kernels import cech_h2 as kernels
 from flash_ph.late import emit
+
+
+# Limit temporary common-neighbour records. A whole edge fits in one batch:
+# each lane of bases can emit at most one record, and no edge is split.
+_MEMBERS = 1 << 26
+# On small clouds the extra launch can cost more than the rows it removes.
+_FILTER_MIN = 256
+
+
+def _witnesses(graph: Graph, limit: float) -> int:
+    """Use two witnesses only on complete unbounded graphs in four or more dimensions."""
+    n, d = graph.points.shape
+    if (n >= _FILTER_MIN and limit == math.inf and 4 <= d <= 1 << 20
+            and 2 * len(graph.length) == n * (n - 1)):
+        return 2
+    return 0
 
 
 def _exact(points) -> float:
@@ -49,6 +66,7 @@ def _exact(points) -> float:
 def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     """Parents of all triangles, and the tetrahedra with an empty ball."""
     E, d = len(graph.length), graph.points.shape[1]
+    witnesses = _witnesses(graph, limit)
     faces = ends.new_empty((size, 2))
     root = ends.new_empty(E)
     start = ends.new_zeros((E, 2))
@@ -61,9 +79,18 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     if dense:
         # Start at the end with fewer earlier neighbours. The probe marks
         # settled edges with -1 and gives a safe scan width for the rest.
-        rows = graph.rows(graph.place[:E])
+        at = graph.place[:E]
+        if d == 3:
+            # Nearby programs can reuse the same points and lists in tile order.
+            # Marks outside the strict cutoff have ranks >= E, in arbitrary slots.
+            if len(graph.order) == E:
+                at = torch.arange(E, dtype=torch.int32, device=ends.device)
+            else:
+                at = (graph.order < E).nonzero()[:, 0].int()
+        rows = graph.rows(at)
+        del at
         kernels.bases[(E,)](
-            None, rows, *args, None, None, 0, SPACE=False, PROBE=True, WIDTH=32 if d == 3 else 64,
+            None, rows, *args, None, None, 0, SPACE=d == 3, PROBE=True, WIDTH=32 if d == 3 else 64,
             num_warps=1, LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
         rows = rows[rows[:, 3] >= 0]
     else:
@@ -73,32 +100,68 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         swap = degree[:, :1] > degree[:, 1:]
         rows = torch.column_stack((
             rank, torch.where(swap, ends.flip(1), ends), degree.min(dim=1).values))
-    launches = list(graph.by_width(rows))
 
-    def bases(*out):
-        for order, options in launches:
-            kernels.bases[(len(order),)](
-                order, rows, *args, *out, PROBE=False, SPACE=d == 3, enable_fp_fusion=False,
-                **options)
+    def collect(order: Tensor, options: dict, offset: int) -> tuple[Tensor, Tensor]:
+        # All common neighbours of these edges are available to every grow
+        # program on the same edge. Their indices are local to this batch.
+        capacity = len(order) * options["WIDTH"]
+        members = ends.new_empty((capacity, 4))
+        count = ends.new_zeros(1, dtype=torch.int64)
+        partner = ends.new_full((len(order),), -1) if witnesses else None
+        kernels.bases[(len(order),)](
+            order, rows, *args, members, count, capacity,
+            PROBE=False, SPACE=d == 3, PARTNER=partner, enable_fp_fusion=False, **options)
+        if witnesses:
+            kernels.filter_bases[(len(order),)](
+                order, rows, partner, *lists, faces, root, start, span, members, E, WIDTH=64,
+                LOOKUP=options["LOOKUP"], WITNESSES=witnesses, num_warps=1,
+                enable_fp_fusion=False)
+        del partner
+        members = members[:int(count)]
+        at = (members[:, 0] >= 0).nonzero()[:, 0]
+        if offset + len(at) >= 1 << 31:
+            raise MemoryError("Too many triangle bases for exact Čech H2")
+        tree = ends.new_empty((len(at), 3))
+        if not len(at):
+            return tree, tree
+        bases = members[at]
+        bases[:, 3] = span[bases[:, 0], 1].clamp_max(1024)
+        launches = list(graph.by_width(bases))
+        del bases
 
-    # Initial space only. In higher dimensions more neighbours survive.
-    reserve = (12 if dense and d > 3 else 4) * len(rows)
-    members = emit(bases, 4, ends.device, max(1 << 16, min(1 << 24, reserve)))
-    if len(members) >= 1 << 31:
-        raise MemoryError("Too many common neighbours for exact Čech H2")
-    at = (members[:, 0] >= 0).nonzero()[:, 0]
-    tree = ends.new_empty((len(at), 3))
-    rows = members[at]
-    rows[:, 3] = span[rows[:, 0], 1].clamp_max(1024)
-    launches = list(graph.by_width(rows))
+        def grow(*out):
+            for indices, config in launches:
+                kernels.grow[(len(indices),)](
+                    indices, at, members, span, start, tree, root, ends, points, d,
+                    *lists, E, *out, FILTERED=witnesses > 0, enable_fp_fusion=False, **config)
 
-    def grow(*out):
-        for order, options in launches:
-            kernels.grow[(len(order),)](
-                order, at, members, span, start, tree, root, ends, points, d,
-                *lists, E, *out, enable_fp_fusion=False, **options)
+        reserve = max(1 << 16, len(tree))
+        tetra = emit(grow, 3, ends.device, reserve)
+        if offset:
+            # grow stores a local position for each nonempty edge. A zero
+            # count makes the position immaterial to the subsequent flow.
+            start[rows[order, 0], 0] += offset
+        # emit returns a view. Avoid retaining its unused tail for other batches.
+        if len(tetra) < reserve:
+            tetra = tetra.clone()
+        return tree, tetra
 
-    tetra = emit(grow, 3, ends.device, max(1 << 16, len(tree)))
+    trees, cells = [], []
+    offset = 0
+    for indices, options in graph.by_width(rows):
+        for part in indices.split(max(1, _MEMBERS // options["WIDTH"])):
+            tree, tetra = collect(part, options, offset)
+            trees.append(tree)
+            cells.append(tetra)
+            offset += len(tree)
+            del tree, tetra
+    if sum(map(len, cells)) >= 1 << 31:
+        raise MemoryError("Too many tetrahedra for exact Čech H2")
+    tree = torch.cat(trees) if trees else ends.new_empty((0, 3))
+    del trees
+    tetra = torch.cat(cells) if cells else ends.new_empty((0, 3))
+    del cells, rows, collect, args, span
+
     whole = tetra[:, 2] < 0
     if whole.any():
         # All common neighbours of the corners. Tetrahedra that are not needed change nothing.

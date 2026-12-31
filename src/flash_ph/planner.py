@@ -1,10 +1,11 @@
-"""Graph sizes and search budgets for automatic H0, H1 and H2.
+"""Solver selection, graph sizes and search budgets for automatic H0, H1 and H2.
 
 Limits are squared distances in both filtrations. Sampling controls work.
 The solvers still decide when all classes have been accounted for.
 """
 from __future__ import annotations
 
+from enum import Enum, auto
 import math
 from typing import NamedTuple
 
@@ -33,6 +34,92 @@ _STREAM_EDGES = 1 << 26
 _SHARE = 0.7
 # Number of points used to estimate when the remaining classes die.
 _SAMPLE = 512
+
+# Effective sizes after removing duplicates, outliers and constant axes.
+COVER_MIN = 1 << 16
+_COVER_MAX = 1 << 22
+_WIDE_MIN, _WIDE_MAX = 1 << 17, 1 << 20
+_WIDE_EDGES = 40
+# Work budgets for the quick H1 extension and the H2 triangle search.
+QUICK_BLOCKS = 1 << 21
+QUICK_POINTS = 1 << 14
+# A graph for H2 takes about 16 times longer than for H1. Allow the search
+# for later triangles as much time as building the next graph.
+_SEARCH = 16
+
+
+class Strategy(Enum):
+    """First attempt for a prepared point cloud. A heuristic never proves completion."""
+
+    H0 = auto()
+    H1 = auto()
+    H2 = auto()
+    REPLAY = auto()
+    WIDE_RIPS_H1 = auto()
+    PLANAR_CECH = auto()
+    DENSE_CECH_H2 = auto()
+    CECH_COVER = auto()
+    RIPS_COVER = auto()
+
+
+def strategy(
+    late: Late, max_dim: int, *, unbounded: bool, replay: bool = False,
+    has_outliers: bool = False, prefer_prefix: bool = False,
+    cover_min: int = COVER_MIN,
+) -> Strategy:
+    """Choose the first attempt without allocating a graph.
+
+    The unbounded flag records the request before relaxing large finite cutoffs.
+    A Rips H2 cover only requires the effective cutoff to be infinite.
+    The dense Čech prefix requires explicit opt-in from the public API.
+    """
+    if replay:
+        return Strategy.REPLAY
+    if not max_dim:
+        return Strategy.H0
+    rips = late.kind.lune
+    if max_dim == 2 and not rips:
+        if late.d < 3:
+            return Strategy.PLANAR_CECH
+        if prefer_prefix and late.d >= 4 and late.cutoff == math.inf:
+            return Strategy.DENSE_CECH_H2
+    if late.d == 3 and late.points.is_cuda:
+        if rips and max_dim == 1 and unbounded and not has_outliers:
+            return Strategy.WIDE_RIPS_H1
+        if late.points.dtype == torch.float32 and cover_min <= late.n <= _COVER_MAX:
+            if not rips and unbounded:
+                return Strategy.CECH_COVER
+            if rips and max_dim == 2 and late.cutoff == math.inf:
+                return Strategy.RIPS_COVER
+    return Strategy.H2 if max_dim == 2 else Strategy.H1
+
+
+def rips_trial_size(late: Late) -> int | None:
+    """A wider Rips H1 trial needs room for ties and quantile overshoot."""
+    if _WIDE_MIN <= late.n <= _WIDE_MAX and late.usable:
+        target = _WIDE_EDGES * late.n
+        if 2 * target <= edge_budget(late.points):
+            return target
+    return None
+
+
+class SuffixPlan(NamedTuple):
+    blocks: float
+    whole_graph: bool
+    check_links: bool
+
+
+def h2_suffix(late: Late, edge_count: int, whole_factor: int) -> SuffixPlan:
+    """Budget the late scan and choose a fallback if its result is inconclusive."""
+    n = late.n
+    pairs = n * (n - 1) // 2
+    fits = late.kind.lune and pairs <= min(LARGE_PAIRS, edge_budget(late.points))
+    if fits and pairs <= whole_factor * edge_count:
+        return SuffixPlan(2 * pairs, True, False)
+    # The next graph targets four times the current number of edges.
+    check = (late.kind.lune and late.cutoff == math.inf and not fits
+             and pairs <= whole_factor * 4 * edge_count)
+    return SuffixPlan(_SEARCH * blocks_for(4 * edge_count, n), False, check)
 
 
 def first_size(n: int) -> int:
@@ -125,17 +212,24 @@ class InitialGraph(NamedTuple):
     graph: Graph | None
 
 
-def initial_graph(late: Late) -> InitialGraph:
+def initial_graph(
+    late: Late, *, prefer_prefix: bool = False, first_pairs: int | None = None,
+) -> InitialGraph:
     """Limit of the first graph, all critical pairs from there on, and their squares.
 
     Also returns the sample of lengths, and the graph if there is one with this limit.
+    ``first_pairs`` overrides the target for this trial graph alone.
+    With ``prefer_prefix`` keep a sampled limit even for a majority of the pairs.
+    This changes only where the first search ends. All later critical pairs are kept.
     """
     n, cutoff = late.n, late.cutoff
     none = torch.empty((0, 2), dtype=torch.int32, device=late.points.device)
     whole = InitialGraph(cutoff, none, none.new_empty(0, dtype=torch.float64), None, None)
     if n * (n - 1) // 2 <= TRIAL_PAIRS or not late.usable:
         return whole
-    lengths, first = LengthSample(late.points, cutoff), first_size(n)
+    floor = first_size(n)
+    first = floor if first_pairs is None else first_pairs
+    lengths = LengthSample(late.points, cutoff)
     every, start = lengths.every, lengths.quantile(first)
     if every <= 8 * first or start == cutoff:
         return whole
@@ -158,18 +252,25 @@ def initial_graph(late: Late) -> InitialGraph:
 
     def edges_past(k):
         """Edges of a graph that reaches a little beyond the k-th last critical pair."""
+        # Use the ordinary floor to compare the cost of including outliers.
+        # The wider trial already sets a lower bound on the limit via start.
         if k > len(critical):
-            return first
-        return max(first, late.kind.further * lengths.count(float(square[critical[-k]])))
+            return floor
+        return max(floor, late.kind.further * lengths.count(float(square[critical[-k]])))
 
     # It has all critical pairs, unless leaving out the last ``few`` makes it much smaller.
     count = edges_past(1) if edges_past(1) <= 4 * edges_past(few) else edges_past(few)
     if 2 * count > every:
         # If a graph of all is too large, more has to be done without lists.
-        if every <= LARGE_PAIRS:
+        if every > LARGE_PAIRS:
+            count = _PART * n
+        elif not prefer_prefix or count >= every:
             return whole
-        count = _PART * n
-    limit = max(start, lengths.quantile(min(count, LARGE_PAIRS // 2)))
+    # Cap only oversized graphs. On a graph that fits, clipping a dense
+    # prefix could put the last critical edge back outside the graph.
+    if every > LARGE_PAIRS:
+        count = min(count, LARGE_PAIRS // 2)
+    limit = max(start, lengths.quantile(count))
     # The first graph will do if this one would have few more edges.
     if lengths.count(limit) < 1.25 * lengths.count(start):
         limit = start

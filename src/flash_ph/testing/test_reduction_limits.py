@@ -58,6 +58,24 @@ def test_chunk_outputs_do_not_retain_full_column_buffers():
             assert result.base.size <= len(order)
 
 
+@pytest.mark.parametrize("max_face", [0, -1], ids=["apparent", "residual"])
+def test_filtration_table_can_only_be_omitted_for_all_pairs(max_face):
+    n = 1
+    args = (
+        np.arange(n, dtype=np.int32), np.array([0, 1], dtype=np.int32),
+        np.array([1], dtype=np.int32), np.zeros(n, dtype=bool),
+        None, np.array([-1, max_face], dtype=np.int32),
+        np.full(64, -1, dtype=np.int64), np.full(64, -1, dtype=np.int64), 64,
+        np.empty(n, dtype=np.int32), np.empty(n, dtype=np.int64),
+        np.empty(n, dtype=np.int32), 0, 0, np.arange(n, dtype=np.intp),
+    )
+    with pytest.raises(ValueError, match="filtration values"):
+        reduce_columns(*args)
+    births, deaths, *_ = reduce_columns(*args, return_all_pairs=True)
+    np.testing.assert_array_equal(births, [0])
+    np.testing.assert_array_equal(deaths, [1])
+
+
 def test_cpu_simplex_pairs_have_no_triangle_limit(monkeypatch):
     from flash_ph import cpu_h1_pairs, rips_persistence_pairs
 
