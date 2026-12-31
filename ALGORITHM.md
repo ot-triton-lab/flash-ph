@@ -637,6 +637,17 @@ The bound itself rules out bars born and killed later. If a check fails or the
 workspace would exceed the budget, the original request continues through
 the ordinary planner.
 
+**Budget and retry for both 3D bounds.** Given a planner budget of $B$
+edges, `certificates.py` caps the marked pairs for Čech at the smaller of
+$128n$ and $\lfloor 7B/8\rfloor$. For Rips the cap is the smaller of $320n$
+and $\lfloor 3B/4\rfloor$. Skip the bound if the cap is below $64n$ for
+Čech or $128n$ for Rips. Count ambiguous marks toward the cap before
+expanding the tiles. These limits reserve workspace and affect scheduling
+only. Each proof supplies its own strict squared limit. If either bound
+is unavailable, its graph does not fit, or the reduction leaves multiple
+components or open higher classes, release the attempt and retry with
+the original cutoff.
+
 **Parents.** In boundaries, a triangle $abc$ with a point $s$ inside its ball becomes
 $abs + acs + bcs$, which have smaller balls. Only if $abc$ has a right angle at $c$, $abs$ is an
 obtuse triangle with the same ball. An obtuse triangle $abx$ with the longest edge $ab$

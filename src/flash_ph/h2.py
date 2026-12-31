@@ -15,13 +15,11 @@ ALGORITHM.md has the proofs.
 """
 from __future__ import annotations
 
-import math
-
 import torch
 from torch import Tensor
 import triton
 
-from flash_ph import edges, h1, planner, rips_bits
+from flash_ph import certificates, h1, planner, rips_bits
 from flash_ph._h1_pairs import LOW, cancel_pairs, killing_triangles
 from flash_ph.edges import pair_squares
 from flash_ph.geometry import CellSearch as Search
@@ -206,35 +204,10 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     return not (triangles[:, 0] >= E).any()
 
 
-def _covered_diagrams(late: Late):
-    """A single graph when the 3D covering bound fits the device budget.
-
-    This is a sufficient stopping condition, never a user cutoff. Reject
-    a loose cover before expanding the tiles, and keep the original Late
-    object intact for the ordinary search if any classes are still open.
-    """
-    from flash_ph._rips_cover import prefix_limit
-
-    points = late.points
-    # These estimates only select a schedule. Count marked pairs before
-    # building neighbour lists and leave room for projection retries.
-    budget = min(320 * late.n, 3 * planner.edge_budget(points) // 4)
-    if budget < 128 * late.n:
-        return None
-    limit = prefix_limit(points.detach().cpu().numpy())
-    if limit is None:
-        return None
-    tiles, count, _ = edges.near_tiles(points, limit, budget)
-    if count > budget:
-        return None
-    graph = build(tiles, points, lambda i, j: late.kind.lengths(points, i, j, limit))
-    del tiles
-    empty = graph.order.new_empty((0, 2))
-    result = _reduce(graph, limit, late.until(limit), empty, graph.length.new_empty(0))
-    merges, first, second = result
-    if len(merges) != late.n - 1 or first[:, 1].isinf().any() or second[:, 1].isinf().any():
-        return None
-    return result
+def _covered_diagrams(graph: Graph, prefix: Late) -> tuple[Tensor, Tensor, Tensor]:
+    """Reduce a certified prefix with no remaining critical edges."""
+    tail = graph.order.new_empty((0, 2))
+    return _reduce(graph, prefix.cutoff, prefix, tail, graph.length.new_empty(0))
 
 
 def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor, Tensor]:
@@ -244,7 +217,7 @@ def h0_h1_h2(late: Late, *, prefer_prefix: bool = False) -> tuple[Tensor, Tensor
     """
     # Direct callers include the adaptive subsample and sparse Replay fallback.
     plan = planner.strategy(late, 2, unbounded=False, prefer_prefix=prefer_prefix,
-                            rips_min=_COVER_MIN)
+                            cover_min=_COVER_MIN)
     return solve(late, plan)
 
 
@@ -255,17 +228,10 @@ def solve(late: Late, plan: Strategy) -> tuple[Tensor, Tensor, Tensor]:
         # A union of balls in the plane has no H2.
         merges, first = h1.h0_h1(late)
         return merges, first, first[:0]
-    if plan is Strategy.RIPS_COVER:
-        try:
-            result = _covered_diagrams(late)
-        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
-            # An edge in the optional longer graph may exceed float32,
-            # even when all the reported deaths would fit.
-            # Release the exception frame and all optional workspace first.
-            pass
-        else:
-            if result is not None:
-                return result
+    if plan in (Strategy.RIPS_COVER, Strategy.CECH_COVER):
+        result = certificates.try_prefix(late, _covered_diagrams)
+        if result is not None:
+            return result
     # Even a modest suffix can supply many candidate tetrahedra. Keep the
     # sampled prefix only for unbounded higher-dimensional Čech H2. The
     # usual search below must still prove that the suffix can be skipped.

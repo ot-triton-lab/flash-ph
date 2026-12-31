@@ -43,6 +43,8 @@ _WIDE_EDGES = 40
 # Work budgets for the quick H1 extension and the H2 triangle search.
 QUICK_BLOCKS = 1 << 21
 QUICK_POINTS = 1 << 14
+# A graph for H2 takes about 16 times longer than for H1. Allow the search
+# for later triangles as much time as building the next graph.
 _SEARCH = 16
 
 
@@ -63,7 +65,7 @@ class Strategy(Enum):
 def strategy(
     late: Late, max_dim: int, *, unbounded: bool, replay: bool = False,
     has_outliers: bool = False, prefer_prefix: bool = False,
-    cech_min: int = COVER_MIN, rips_min: int = COVER_MIN,
+    cover_min: int = COVER_MIN,
 ) -> Strategy:
     """Choose the first attempt without allocating a graph.
 
@@ -84,10 +86,10 @@ def strategy(
     if late.d == 3 and late.points.is_cuda:
         if rips and max_dim == 1 and unbounded and not has_outliers:
             return Strategy.WIDE_RIPS_H1
-        if late.points.dtype == torch.float32 and late.n <= _COVER_MAX:
-            if not rips and unbounded and late.n >= cech_min:
+        if late.points.dtype == torch.float32 and cover_min <= late.n <= _COVER_MAX:
+            if not rips and unbounded:
                 return Strategy.CECH_COVER
-            if rips and max_dim == 2 and late.cutoff == math.inf and late.n >= rips_min:
+            if rips and max_dim == 2 and late.cutoff == math.inf:
                 return Strategy.RIPS_COVER
     return Strategy.H2 if max_dim == 2 else Strategy.H1
 
