@@ -181,3 +181,52 @@ def test_farther_edge_crosses_rounding_boundary(cut, death):
     out = cech_persistence(x, cut, 2)
     assert out[1].tolist() == [[LOW, death]]
     assert not len(out[2])
+
+
+@pytest.mark.parametrize("k", [2, 3])
+@pytest.mark.parametrize("count,copies", [(64, 1), (8, 15)])
+@pytest.mark.parametrize("r", [MID, math.inf])
+@pytest.mark.parametrize("cech", [False, True])
+def test_remote_copies(k, count, copies, r, cech):
+    if cech and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    x = torch.from_numpy(rays(k, count))
+    # Interleave copies with a repeated cluster point. A sign change at
+    # zero must not turn the distant site into two distinct vertices.
+    far = x[-1:].repeat(copies, 1)
+    far[:, -1] = -0.0
+    points = torch.cat((far[:1], x[:3], x[:1], far[1:], x[3:]))
+    if torch.cuda.is_available():
+        points = points.cuda()
+    truth = expected(k, r, count)
+    if not cech:
+        truth[0] *= 2
+        if r == MID:
+            truth[0][-2, 1] = math.inf
+        truth[1:] = [torch.empty((0, 2), dtype=torch.float32) for _ in range(2)]
+    truth[0] = torch.cat((truth[0].new_zeros((copies + 1, 2)), truth[0]))
+    for dim in (0, 1, 2):
+        out = (cech_persistence(points, r, dim) if cech
+               else rips_persistence(points, 2 * r, dim))
+        assert len(out) == dim + 1
+        for got, want in zip(out, truth):
+            assert got.device == points.device
+            torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+
+def test_first_cluster_indices_keep_subnormals_and_merge_signed_zeros():
+    from flash_ph._remote import separated
+
+    # Use bit patterns to keep the smallest positive subnormal even if
+    # the host flushes subnormal arithmetic. The input is not contiguous.
+    t = torch.tensor([[2., 0., 2., 0., 0.], [-0., -0., 0., 0., 0.]], dtype=torch.float32)
+    t.view(torch.int32)[1, 3] = 1
+    keep, _ = separated(t.T, 1., 2, cech=True)
+    assert keep.tolist() == [1, 3]
+
+
+@pytest.mark.parametrize("r,death", [(1., math.inf), (math.nextafter(1., math.inf), 2.)])
+def test_two_repeated_locations(r, death):
+    x = torch.tensor([[2.], [0.], [2.], [-0.], [0.]], dtype=torch.float32)
+    out = rips_persistence(x, 2 * r, 0)
+    assert out[0][:, 1].tolist() == [0., 0., 0., death, math.inf]
