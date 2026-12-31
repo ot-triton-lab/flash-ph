@@ -14,6 +14,8 @@ from flash_ph.late import Late
 
 # Fewer points than this are inexpensive even with one distant point.
 _MOST_FAR = 64
+# Amortize a spatial subdivision over a large graph.
+_CECH_MIN = 1 << 16
 
 
 def _h0(late: Late) -> Tensor:
@@ -70,6 +72,41 @@ def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
     return points[others], kind.unit(kind.value(square.amin(0, keepdim=True)))
 
 
+def _cech_prefix(late: Late, max_dim: int):
+    """Try one graph through the last empty support ball. Keep Late intact for retries."""
+    from flash_ph import h1
+    from flash_ph._cech_cover import prefix_limit
+    from flash_ph.graph import build
+
+    points = late.points
+    # Reserve workspace beyond the planner's per-edge allowance. Count
+    # marked pairs before allocating the graph, including ambiguous ones.
+    budget = min(128 * late.n, 7 * planner.edge_budget(points) // 8)
+    if budget < 64 * late.n:
+        return None
+    limit = prefix_limit(points)
+    if limit is None:
+        return None
+    tiles, count, _ = edges.near_tiles(points, limit, budget)
+    if count > budget:
+        return None
+    graph = build(tiles, points, lambda i, j: late.kind.lengths(points, i, j, limit))
+    del tiles
+    tail = graph.order.new_empty((0, 2))
+    later = graph.length.new_empty(0)
+    if max_dim == 2:
+        from flash_ph import h2
+
+        result = h2._reduce(graph, limit, late.until(limit), tail, later)
+    else:
+        search = late.kind.search(graph, limit, len(graph.length) + 1)
+        pairs = h1.pair_edges(graph, tail, later, search)
+        result = pairs.merges, h1.intervals(pairs.birth, pairs.killer, pairs.value)
+    if len(result[0]) != late.n - 1 or any(bars[:, 1].isinf().any() for bars in result[1:]):
+        return None
+    return result
+
+
 def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False) -> list[Tensor]:
     """Sorted diagrams, keeping only bars of positive length above H0.
 
@@ -86,6 +123,7 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=Fa
     h0[:repeats, 1] = 0
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
+    unbounded = cutoff == math.inf
     # All squared values are below twice that of the diagonal of a box around the points.
     if not replay and cutoff < math.inf and cutoff > 4 * float(
             (points.amax(0).double() - points.amin(0)).square().sum()):
@@ -100,8 +138,19 @@ def diagrams(kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=Fa
     if len(points) ** 2 // 2 > planner.TRIAL_PAIRS:
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
+    prefix = None
+    if (unbounded and max_dim and not kind.lune and late.d == 3 and not replay
+            and _CECH_MIN <= late.n <= 1 << 22 and points.is_cuda
+            and points.dtype == torch.float32):
+        try:
+            prefix = _cech_prefix(late, max_dim)
+        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
+            # Let the optional graph go before the ordinary planner checks free memory.
+            pass
     try:
-        if replay:
+        if prefix is not None:
+            merges, *found = prefix
+        elif replay:
             from flash_ph.rips_replay import solve
 
             merges, *found = solve(late)

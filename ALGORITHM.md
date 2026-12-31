@@ -570,6 +570,54 @@ For points in general position and up to dimension three, this leaves edges, acu
 tetrahedra around their centre, whose balls have no point inside. With ties, right triangles and
 flat tetrahedra can remain as well.
 
+**A single graph for unbounded three-dimensional Čech.** For H1 and H2,
+`_cech_cover.py` can bound all changes by bounding empty support balls.
+The pairing above works even if several faces have the same ball. Within
+the group for one ball, toggle a fixed interior point, processing larger
+cofaces first. This preserves the ball since the point lies on no support.
+A face and coface of equal value have the same ball by uniqueness of
+the minimum enclosing ball. It suffices to include every empty ball whose
+centre is in the convex hull of its nearest sites. This condition concerns
+Čech simplices only. The Rips argument in section 3.7 requires a bound on
+the nearest distance everywhere in the box.
+
+A power-of-two scaling and integer translation enclose each site coordinate
+in $[p,p+1]$. The initial floor is exact after promotion from normal float32
+to float64. Shifting all translated integers right by $k$ gives the floor
+at the coarser scale. Invalid or subnormal inputs skip this optimization.
+A heuristic picks the integer bin width $P$ and a target radius $P/2$.
+The following checks establish the bound independently of that choice.
+
+1. Split each bin into $4^3$ cells. For each site compute an upper bound
+   on its squared distance from every point of a cell by summing the
+   squares of the farthest endpoint differences on all axes. Any one
+   witness at or below the target covers the entire cell.
+2. For each remaining cell, inspect the bin and its 26 neighbours in full.
+   With $U$ the smallest of the upper bounds, retain every site with a
+   squared distance lower bound at most $U+\lfloor U/2^{23}\rfloor+1$.
+   Every site outside these bins is at least $P$ away. Decline if the
+   retained threshold reaches $P^2$ or any list would overflow. The list
+   now contains all nearest sites throughout the cell, including ties.
+   For $P\le8192$, $3(2P+1)^2<2^{30}$ bounds every squared sum used here.
+3. Bisect each remaining cell on all axes. Reuse its original site list,
+   testing distance bounds again on each child. For a positive radius
+   $R$ with centre $c=\sum_i w_i p_i$ supported on the sphere, each
+   $w_i R=\lVert\sum_{j\ne i}w_j(p_j-c)\rVert\le(1-w_i)R$, so
+   $w_i\le1/2$. In any projection, twice the projected centre must lie
+   between the sums of the two smallest and two largest site projections.
+   Test the 13 directions in $\{-1,0,1\}^3$ up to sign, excluding zero,
+   enclosing both the site and centre coordinates. Disjoint intervals
+   rule out this child. Unresolved children at the depth limit contribute
+   their full upper bounds.
+
+Use the larger of the target and the surviving bounds, in squared units.
+Convert to squared diameter and enlarge by a factor $1+2^{-20}$ for the
+strict cutoff. Only the prefix search sees this limit. As a consistency
+check, require a connected graph with no open positive-dimensional bars.
+The bound itself rules out bars born and killed later. If a check fails or the
+workspace would exceed the budget, the original request continues through
+the ordinary planner.
+
 **Parents.** In boundaries, a triangle $abc$ with a point $s$ inside its ball becomes
 $abs + acs + bcs$, which have smaller balls. Only if $abc$ has a right angle at $c$, $abs$ is an
 obtuse triangle with the same ball. An obtuse triangle $abx$ with the longest edge $ab$
