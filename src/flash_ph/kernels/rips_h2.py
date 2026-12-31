@@ -90,11 +90,15 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
             tried = tl.where(found, tried + 1, TRIALS)
         if CERTIFY:
             if count > 0:
-                # Retain only centres in the closed neighbourhood of every
-                # tested centre. These form a clique in the winning star.
-                tested = member & ~available
-                common = tl.reduce(tl.where(tested, hits, 255), 0, combine_fn=_intersection)
-                hits = hits & common
+                # Keep the tested vertices of the winning star in the high
+                # byte and their common closed neighbourhood in the low byte.
+                tested = member & ~available & ~todo
+                both = tl.where(tested, hits, 255) | (tl.where(lane == pick, hits, 255) << 8)
+                centres = tl.reduce(both, 0, combine_fn=_intersection)
+                hits = hits & (centres >> 8)
+                # All tested neighbours of x in the star are connected through
+                # a common neighbour of x. Otherwise use one of them, if any.
+                hits = tl.where(todo & ((hits & centres) == 0), hits & -hits, hits)
     if FACES is not None:
         tl.store(ROOT + e, root)
         if TRIALS > 1:
