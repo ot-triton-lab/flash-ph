@@ -439,7 +439,7 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None, ma
         values = out.tolist()
         assert {i: values[i] for i in masks} == masks
 
-    def run(certify, store):
+    def run(certify, store, **options):
         roots = g.order.new_empty(e + 1)
         faces = g.order.new_empty((e + 1, 2)) if store else None
         spans = g.order.new_zeros((e + 1, 2)) if store else None
@@ -447,7 +447,7 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None, ma
         count = g.order.new_zeros(1, dtype=torch.int64)
         replay.rips_h2.link_forest[(1,)](
             group, rows, g.near, g.near_rank, g.length, *g.lookup(), faces, roots,
-            spans, out, count, len(out), CERTIFY=certify, **args)
+            spans, out, count, len(out), CERTIFY=certify, **args, **options)
         assert int(count) <= len(out)
         witness = (faces[e].tolist(), spans[e].tolist()) if store else None
         return int(roots[e]), witness, out[:int(count)].tolist()
@@ -457,6 +457,9 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None, ma
     packed = run(False, False)
     assert run(True, True) == stored
     assert run(True, False) == packed
+    if width == 2048 and replay._cap_registers(
+            SimpleNamespace(length=range(replay._BATCH + 1), order=g.order)):
+        assert run(True, False, maxnreg=64) == packed
     return e, stored, packed
 
 
@@ -529,6 +532,52 @@ def test_first_parent_outside_the_certified_set(connected, lookup):
     assert packed == ((1 << 17) | 11, None, chords)
 
 
+@pytest.mark.parametrize("cc", [(8, 0), (8, 6), (9, 0)])
+def test_replay_register_device_and_size(monkeypatch, cc):
+    from triton.backends.nvidia.compiler import CUDAOptions
+
+    monkeypatch.setattr(torch.version, "cuda", "12.9")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: cc)
+    order = SimpleNamespace(is_cuda=True, device=torch.device("cuda"))
+    g = SimpleNamespace(order=order, length=range(replay._BATCH))
+    assert not replay._cap_registers(g)
+    g.length = range(replay._BATCH + 1)
+    supported = "maxnreg" in CUDAOptions.__dataclass_fields__
+    assert replay._cap_registers(g) == (cc == (8, 0) and supported)
+    order.is_cuda = False
+    assert not replay._cap_registers(g)
+
+
+def test_replay_register_limit(monkeypatch):
+    # A fixed launch trace exercises the real width buckets without CUDA.
+    widths = graph._WIDTHS
+    rows = torch.zeros((len(widths), 4), dtype=torch.int32)
+    rows[:, 3] = torch.tensor(widths)
+    g = SimpleNamespace(order=torch.arange(len(widths)), length=range(len(widths)),
+                        rows=lambda ids: rows[ids], table=[0], lookup=lambda: (),
+                        near=None, near_rank=None)
+    g.by_width = lambda rows: graph.RankLookup.by_width(g, rows)
+    calls = []
+
+    class Trace:
+        def __getitem__(self, grid):
+            return lambda *args, **kw: calls.append((kw["WIDTH"], kw.get("maxnreg")))
+
+    monkeypatch.setattr(replay.rips_h2, "link_forest", Trace())
+    monkeypatch.setattr(replay, "_BATCH", len(widths))
+    assert not replay._cap_registers(g)
+    replay._scan_ranges(g, None)
+    assert calls == [(w, None) for w in widths]
+    calls.clear()
+    monkeypatch.setattr(replay, "_cap_registers", lambda g: True)
+    replay._scan_ranges(g, None)
+    assert calls == [(w, 64 if 512 <= w <= 2048 else None) for w in widths]
+    calls.clear()
+    monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", 1)
+    replay._scan_ranges(g, None)
+    assert calls == [(w, None) for w in widths]
+
+
 @cuda
 def test_certified_batches_keep_all_records(monkeypatch):
     x = cloud("sphere", 310, 3, 42)
@@ -541,6 +590,7 @@ def test_certified_batches_keep_all_records(monkeypatch):
     run = replay.rips_h2.link_forest.run
 
     def original(*args, **kw):
+        kw.pop("maxnreg", None)
         if kw.pop("CERTIFY"):
             sizes.add(kw["num_warps"])
         return run(*args, **kw)

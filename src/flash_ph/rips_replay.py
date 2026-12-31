@@ -84,8 +84,19 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
     return words, torch.cat(parts) if parts else words.new_empty((0, 3))
 
 
+def _cap_registers(g: CompactGraph) -> bool:
+    """Restrict this launch policy to the measured multi-batch SM80 scans."""
+    if (len(g.length) <= _BATCH or not g.order.is_cuda or torch.version.cuda is None
+            or torch.cuda.get_device_capability(g.order.device) != (8, 0)):
+        return False
+    from triton.backends.nvidia.compiler import CUDAOptions
+
+    return "maxnreg" in CUDAOptions.__dataclass_fields__
+
+
 def _scan_ranges(g: CompactGraph, index) -> tuple[Tensor, list[Tensor]]:
     """Save rank-indexed decision words and the unpaired roots and chords."""
+    cap = _cap_registers(g)
     words = g.order.new_empty(len(g.length))
     parts = []
     begin, batch = 0, _BATCH
@@ -108,6 +119,10 @@ def _scan_ranges(g: CompactGraph, index) -> tuple[Tensor, list[Tensor]]:
                 # register pressure on rows with more than four lanes per thread.
                 certify = (1 < rips_stream._ROOT_TRIALS <= 8 and
                            options["WIDTH"] <= 128 * options["num_warps"])
+                # Four candidates per thread. At width 2048 this lets two
+                # 512-thread blocks share the SM's 65536 registers.
+                if cap and certify and 512 <= options["WIDTH"] <= 2048:
+                    options["maxnreg"] = 64
                 rips_h2.link_forest[(len(order),)](
                     order, rows, g.near, g.near_rank, g.length, *g.lookup(),
                     None, words, None, *out, TRIALS=rips_stream._ROOT_TRIALS,
