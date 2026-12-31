@@ -1,6 +1,7 @@
 """Check the optional full Rips certificate against explicit earlier links."""
 from itertools import combinations
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -124,6 +125,27 @@ def test_suffix_exact_pass(monkeypatch, split):
     assert not rips_bits.connected_suffix(points, 63, 4.)
 
 
+@pytest.mark.parametrize("words", [512, 1024])
+def test_wide_exact_suffix(monkeypatch, words):
+    """Exercise both wide launches without a quadratic test fixture."""
+    points = torch.arange(17, device="cuda", dtype=torch.float32)[:, None]
+    run = rips_bits.kernels.connected_links.run
+    launches = []
+
+    def observe(*args, **kw):
+        if kw["EXACT"]:
+            launches.append((kw["WORDS"], kw["num_warps"]))
+        return run(*args, **kw)
+
+    monkeypatch.setattr(rips_bits, "triton", SimpleNamespace(next_power_of_2=lambda _: words))
+    monkeypatch.setattr(rips_bits, "RATIO", 100.)
+    monkeypatch.setattr(rips_bits.kernels.connected_links, "run", observe)
+    assert rips_bits.connected_suffix(points, 16, 4.)
+    assert launches and set(launches) == {(words, words // 32)}
+    points[8:] += 100
+    assert not rips_bits.connected_suffix(points, 15, 4.)
+
+
 def test_suffix_budget(monkeypatch):
     points = torch.arange(65, device="cuda", dtype=torch.float32)[:, None]
 
@@ -139,7 +161,8 @@ def test_suffix_budget(monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["line", "octahedron", "oom"])
-def test_unbounded_stop(monkeypatch, case):
+@pytest.mark.parametrize("bound", ["size", "memory"])
+def test_unbounded_stop(monkeypatch, case, bound):
     if case == "octahedron":
         # The prefix is K(2,4), with no H2. A later edge has a disconnected
         # link, and the four remaining rim edges produce a positive H2 bar.
@@ -164,7 +187,11 @@ def test_unbounded_stop(monkeypatch, case):
     def no_memory(*args):
         raise torch.cuda.OutOfMemoryError("optional certificate")
 
-    monkeypatch.setattr(planner, "LARGE_PAIRS", 0)
+    if bound == "size":
+        monkeypatch.setattr(planner, "LARGE_PAIRS", 0)
+    else:
+        pairs = len(points) * (len(points) - 1) // 2
+        monkeypatch.setattr(planner, "edge_budget", lambda _: pairs - 1)
     monkeypatch.setattr(planner, "initial_graph", first)
     monkeypatch.setattr(h1, "_beyond", lambda *args: None)
     monkeypatch.setattr(h2, "_reduce", reduce)
@@ -188,3 +215,40 @@ def test_suffix_only_for_full_rips(monkeypatch, kind, cutoff):
     monkeypatch.setattr(h1, "_beyond", lambda *args: None)
     monkeypatch.setattr(rips_bits, "connected_suffix", unexpected)
     assert not h2._settled(Late(kind, x, cutoff), g, .5)
+
+
+@pytest.mark.parametrize("multiple", [1, 2, 5])
+def test_small_suffix_admission(monkeypatch, multiple):
+    points = torch.arange(10, device="cuda", dtype=torch.float32)[:, None]
+    graph = planner.build_graph(Rips, points, 2.)
+    pairs = 45
+    assert len(graph.length) == 9
+    late = Late(Rips, points, math.inf)
+    built, checked = [], []
+    original = h2.build
+
+    def whole(*args):
+        built.append(True)
+        return original(*args)
+
+    def certify(points, first, limit):
+        checked.append(first)
+        return True
+
+    monkeypatch.setattr(h1, "_beyond", lambda *args: None)
+    monkeypatch.setattr(h2, "_WHOLE", multiple)
+    monkeypatch.setattr(h2, "build", whole)
+    monkeypatch.setattr(rips_bits, "connected_suffix", certify)
+    # At the exact memory limit only 5 * 9 reaches all 45 pairs.
+    monkeypatch.setattr(planner, "edge_budget", lambda _: pairs)
+    h2._settled(late, graph, 2.)
+    assert built == ([True] if multiple == 5 else [])
+    assert not checked
+
+    # With one fewer edge the full graph is ruled out. A certificate is
+    # eligible as soon as the next fourfold expansion would be dense enough.
+    built.clear()
+    monkeypatch.setattr(planner, "edge_budget", lambda _: pairs - 1)
+    assert h2._settled(late, graph, 2.) == (multiple >= 2)
+    assert checked == ([9] if multiple >= 2 else [])
+    assert not built

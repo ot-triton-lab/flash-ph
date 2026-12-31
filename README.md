@@ -241,6 +241,11 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 - **Cutoffs** accept nonnegative values, including positive infinity, and are compared with lengths in float64. A length just below the cutoff can equal it after rounding to float32. Lengths beyond the float32 range raise `OverflowError`. The threshold helpers retain float64 through their distance reductions, independently of the default PyTorch dtype.
 - **GPU (CUDA) required** for speed. CPU fallback is available but not the target use case.
 
+For CPU H2 diagrams with more than 121,977 non-isolated vertices, Flash-PH
+splits the final graph at articulation vertices. A block above that limit
+can still be processed when it has no triangles. A larger block with a
+triangle raises `OverflowError`. Try a smaller cutoff in that case.
+
 ## Choosing `max_edge_length`
 
 Automatic diagrams on CUDA often need no cutoff, and `math.inf` gives the whole diagram. A cutoff
