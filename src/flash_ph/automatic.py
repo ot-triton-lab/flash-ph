@@ -6,10 +6,10 @@ import math
 import torch
 from torch import Tensor
 
-from flash_ph import edges, planner
+from flash_ph import certificates, edges, planner
 from flash_ph.boruvka import spanning_forest
 from flash_ph.edges import pair_squares
-from flash_ph.h1 import h0_h1, unbounded_rips_3d
+from flash_ph.h1 import covered_diagrams, h0_h1, unbounded_rips_3d
 from flash_ph.late import Late
 from flash_ph.planner import Strategy
 
@@ -73,49 +73,19 @@ def _outlier(kind, points: Tensor) -> tuple[Tensor, Tensor] | None:
     return points[others], kind.unit(kind.value(square.amin(0, keepdim=True)))
 
 
-def _cech_prefix(late: Late, max_dim: int):
-    """Try one graph through the last empty support ball. Keep Late intact for retries."""
-    from flash_ph import h1
-    from flash_ph._cech_cover import prefix_limit
-    from flash_ph.graph import build
-
-    points = late.points
-    # Reserve workspace beyond the planner's per-edge allowance. Count
-    # marked pairs before allocating the graph, including ambiguous ones.
-    budget = min(128 * late.n, 7 * planner.edge_budget(points) // 8)
-    if budget < 64 * late.n:
-        return None
-    limit = prefix_limit(points)
-    if limit is None:
-        return None
-    tiles, count, _ = edges.near_tiles(points, limit, budget)
-    if count > budget:
-        return None
-    graph = build(tiles, points, lambda i, j: late.kind.lengths(points, i, j, limit))
-    del tiles
-    tail = graph.order.new_empty((0, 2))
-    later = graph.length.new_empty(0)
-    if max_dim == 2:
-        from flash_ph import h2
-
-        result = h2._reduce(graph, limit, late.until(limit), tail, later)
-    else:
-        search = late.kind.search(graph, limit, len(graph.length) + 1)
-        pairs = h1.pair_edges(graph, tail, later, search)
-        result = pairs.merges, h1.intervals(pairs.birth, pairs.killer, pairs.value)
-    if len(result[0]) != late.n - 1 or any(bars[:, 1].isinf().any() for bars in result[1:]):
-        return None
-    return result
-
-
 def _solve(late: Late, max_dim: int, *, replay: bool, unbounded: bool,
            has_outliers: bool, prefer_prefix: bool) -> tuple[Tensor, ...]:
     """Execute the selected strategy and fall back on the original request."""
-    from flash_ph import h2
+    cover_min = _CECH_MIN
+    if max_dim == 2:
+        from flash_ph import h2
+
+        if late.kind.lune:
+            cover_min = h2._COVER_MIN
 
     plan = planner.strategy(
         late, max_dim, unbounded=unbounded, replay=replay, has_outliers=has_outliers,
-        prefer_prefix=prefer_prefix, cech_min=_CECH_MIN, rips_min=h2._COVER_MIN)
+        prefer_prefix=prefer_prefix, cover_min=cover_min)
     if plan is Strategy.REPLAY:
         from flash_ph.rips_replay import solve
 
@@ -124,16 +94,11 @@ def _solve(late: Late, max_dim: int, *, replay: bool, unbounded: bool,
         return (_h0(late),)
     if plan is Strategy.WIDE_RIPS_H1:
         return unbounded_rips_3d(late)
-    if plan is Strategy.CECH_COVER:
-        try:
-            result = _cech_prefix(late, max_dim)
-        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
-            # Release the optional graph before the planner checks free memory.
-            pass
-        else:
+    if max_dim == 1:
+        if plan is Strategy.CECH_COVER:
+            result = certificates.try_prefix(late, covered_diagrams)
             if result is not None:
                 return result
-    if max_dim == 1:
         return h0_h1(late)
     return h2.solve(late, plan)
 

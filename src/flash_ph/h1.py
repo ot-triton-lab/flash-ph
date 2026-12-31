@@ -232,6 +232,14 @@ def _extend(
     return pairs
 
 
+def covered_diagrams(graph: Graph, prefix: Late) -> tuple[Tensor, Tensor]:
+    """Reduce a certified Čech prefix with no critical tail."""
+    search = prefix.kind.search(graph, prefix.cutoff, len(graph.length) + 1)
+    tail = graph.order.new_empty((0, 2))
+    pairs = pair_edges(graph, tail, graph.length.new_empty(0), search)
+    return pairs.merges, intervals(pairs.birth, pairs.killer, pairs.value)
+
+
 def unbounded_rips_3d(late: Late) -> tuple[Tensor, Tensor]:
     """Try a wider first graph to avoid having to search a second one."""
     target = planner.rips_trial_size(late)
