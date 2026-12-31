@@ -857,6 +857,16 @@ bits of information per lane during one search. It adds no persistent array.
 Rows with more than four positions per thread use the ordinary search to
 limit register pressure. A failed certificate can cost extra work.
 
+For a certified search of power-of-two width $W$, let $i<W$ be the
+lane's priority. Store $i$ for a fresh vertex, $W+i$ for a failed one,
+$2W$ for a seen one and $2W+1$ for padding, followed by eight low mask
+bits. The smallest pending priority is unique, so a single minimum
+selects the same vertex and its centre mask. Bit $W$ of the priority
+field distinguishes failed vertices. Clearing that bit on a neighbour
+of a newly inserted vertex restores its original priority. The component
+search likewise gives the frontier priority before the remaining
+vertices. These encodings exist only within a program.
+
 At most $2^{24}$ triples and as many index entries are cached. A miss
 rebuilds all exceptional parents on the requested edge. If a layer needs
 too many links at once, split the unresolved queries and retain answers

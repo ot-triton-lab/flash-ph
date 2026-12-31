@@ -38,7 +38,7 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(state[:, 1], -counts)
 
 
-def _link_scan(size, link, trials, *, reverse=False, lookup=True):
+def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None):
     """Give the link of edge 01 an arbitrary simple graph in a fixed lane order."""
     if reverse:
         order = [(0, i) for i in range(2, size + 2)]
@@ -57,8 +57,8 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True):
     g = build(tiles, x, lambda i, j: weight[i, j])
     rows = g.order.new_tensor([[e, 0, 1, size]])
     group = g.order.new_zeros(1, dtype=torch.int64)
-    args = dict(WIDTH=256 if reverse else 64, LOOKUP=lookup, TRIALS=trials,
-                num_warps=2 if reverse else 1)
+    width = width or (256 if reverse else 64)
+    args = dict(WIDTH=width, LOOKUP=lookup, TRIALS=trials, num_warps=max(1, width // 128))
 
     def run(certify, store):
         roots = g.order.new_empty(e + 1)
@@ -143,6 +143,20 @@ def test_certified_batches_keep_all_records(monkeypatch):
     assert max(sizes) > 1 and len(triples)
     assert torch.equal(words, expected)
     assert sorted(triples.tolist()) == sorted(ordinary.tolist())
+
+
+@cuda
+def test_wide_reactivation_and_new_root():
+    # Lane 2016 has priority 63, before 1 and 2. It fails first, then
+    # beats 2 again as soon as 1 enters the forest. Lane 2 is isolated.
+    high = 2016
+    link = [(0, j) for j in range(3, 2047) if j != high]
+    link += [(high, 1), (1, 5), (1, 6)]
+    e, stored, packed = _link_scan(2047, link, 8, width=2048)
+    parents = [[e, 3, 7], [e, high + 2, 3], [e, 4, 4]]
+    chord = [~e, 3, 8]
+    assert stored == (2, ([0, 1], [0, 3]), parents + [chord])
+    assert packed == ((3 << 17) | 3, None, [chord, [e, 4, 4]])
 
 
 def test_replay_requires_cuda():
