@@ -313,6 +313,23 @@ simplified form, like a path in a union-find. If the sums get too long, reduced 
 as bits instead. Matrices with at most 8,192 births and 131,072 entries skip the passes on the
 GPU.
 
+Many terms in long columns can drop out immediately. The density test can also
+precede GPU elimination, so the CPU may receive a smaller matrix under the
+same dense classification. For a dense classification and $8192 \le n < 2^{31}-1$
+births at the CPU, the solver first tries sparse substitution with limits.
+For $m$ keys, the trial reserves
+$B = \max(8192,\min(2^{23},\lfloor m/8\rfloor))$ 32-bit slots for saved sums.
+The trial charges the full length of each requested sum and one per extra link followed
+on a singleton chain. The cumulative charge
+may reach at most $\min(B,8192+i)$ after reading $i$ input keys. If the trial hits a
+limit it discards all its local state and starts the bit reduction from the unchanged
+keys. Once every birth has a pivot, later columns cannot change any pair.
+
+The input scan, charged substitutions and copies of new or simplified sums take
+$O(m+B)$ work in total. Each new sum occupies fresh slots, and a rewritten sum fits
+in a previously charged range. The trial also initializes $O(n)$ storage for $n$
+births. These empirical limits exclude the work and memory of a possible restart.
+
 ### 3.5 Stopping early
 
 > If no H1 class is left at a limit $T$, and every later critical edge joins two components,
@@ -463,13 +480,16 @@ class. If no later link is disconnected and no H2 class is left, the later criti
 complete all three diagrams. The search of Section 3.6 looks for such links. It also lists
 connected ones when float32 is too coarse, so those that it finds are searched once more in float64,
 one by one. On closed surfaces, links of long pairs are wide rings without a centre, and very many
-pairs stay open. For up to 8,192 points, the search for H1 in a graph of all pairs decides then, with
-the rows of bits of Section 3.3. It orders later edges in another way if their lengths agree, so
+pairs stay open. For up to 8,192 points, when the full graph fits the edge budget and
+the prefix is dense enough, an H1 search on all pairs can decide this with the bit
+rows of Section 3.3. It orders later edges in another way if their lengths agree, so
 equal ones rule it out.
 
-**Checking later links without their forests.** For unbounded Rips on 8,193 through
-32,768 distinct points, an inconclusive search can instead be followed by a dense
-connectivity check. This is tried only after all current H2 classes have died and
+**Checking later links without their forests.** For unbounded Rips on up to
+32,768 distinct points, a connectivity check can follow an inconclusive search
+when the full graph exceeds the fixed pair limit or the memory-dependent edge
+budget. The check has its own space estimate.
+This is tried only after all current H2 classes have died and
 when the next graph would bring all pairs within the density budget. The check
 sorts the upper triangle stably by float64 squared distance. Its row-major order
 breaks ties by endpoint number, as in `Late.keys`. This matters because earlier
@@ -964,6 +984,25 @@ temporary layers, all emitted cells, output keys and reduction fill are
 separate constraints. The cache bound alone gives no guarantee of success.
 
 ### CPU Memory
+
+For H2, giotto-ph 0.2.4 can overflow its signed 64-bit simplex index
+when $n$ exceeds 121,977, even on a graph without triangles. Above this
+limit, after dropping isolated vertices, CPU diagrams use the vertex-biconnected
+blocks of the final graph. An iterative depth-first search partitions the
+edges. Bridges do not enter any cycle. Each simple cycle and each simplex
+of dimension at least two lies in a single block. Thus at every earlier
+filtration value the cycle spaces and boundary spaces in positive dimensions
+split over those same blocks, compatibly with inclusion. H0 uses the original
+global forest.
+
+Blocks are packed whole, copying articulation vertices to keep different
+blocks disjoint. Each batch fits the backend limit. A single oversized cycle
+contributes one essential H1 bar born at its last edge. For other oversized
+blocks, orient the edges by degree and break ties by vertex index. A triangle
+exists exactly when a vertex has two forward neighbours joined by an edge.
+If there is none, every prefix is a graph. Each edge rejected by Kruskal
+starts an essential H1 class and H2 stays empty. Oversized blocks containing
+triangles still raise an explicit overflow error.
 
 The giotto-ph handoff stores $O(n+E)$ COO entries, including the diagonal.
 Automatic diagrams hold what the GPU leaves of the matrices of births and

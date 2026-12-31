@@ -13,8 +13,7 @@ import torch
 from torch import Tensor
 import triton
 
-from flash_ph import edges, h1, h2, rips_stream
-from flash_ph._h1_pairs import cancel_pairs
+from flash_ph import edges, graph, h1, h2, rips_stream
 from flash_ph.graph import table_size
 from flash_ph.kernels import rips_h2, rips_replay as kernels
 from flash_ph.late import Late, TooMany, emit
@@ -176,6 +175,11 @@ class _Cache:
     def __init__(self, links: _Links, capacity: int):
         if not 0 < capacity < 1 << 29:
             raise ValueError("Invalid parent cache capacity")
+        # Older Triton versions cannot subscript a constexpr tuple. Check
+        # the width sequence once before prepare derives it from its length.
+        self.widths = graph._WIDTHS
+        if not self.widths or any(w != 32 << k for k, w in enumerate(self.widths)):
+            raise ValueError("Rips H2 replay widths must double from 32")
         counts = links.state[:, 1]
         if len(counts) and int(counts.min()) < -capacity:
             raise MemoryError("One Rips link exceeds the parent cache")
@@ -194,13 +198,18 @@ class _Cache:
         self.n_live = self.used = 0
 
     def _query(self, keys: Tensor) -> Tensor:
+        """The caller checks the combined error and miss flag before using y."""
         t = self.links
         y = t.root.new_empty(len(keys))
         kernels.parents[(triton.cdiv(len(keys), 128),)](
             keys, t.root, t.state, self.tree, *t.graph.lookup(), y, self.bad, len(keys), B=128)
-        if int(self.bad):
-            raise RuntimeError("Inconsistent Rips H2 parent range")
         return y
+
+    def _has_misses(self) -> bool:
+        status = int(self.bad)
+        if status & ~1:
+            raise RuntimeError("Inconsistent Rips H2 parent range")
+        return status == 1
 
     def _fill(self, ids: Tensor, counts: Tensor, total: int):
         t = self.links
@@ -208,27 +217,36 @@ class _Cache:
         if self.used + total > self.capacity:
             self.clear()
         start = self.used
-        t.state[ids, 0] = (start + counts.cumsum(0) - counts).int()
-        code = g.choice[ids].int() & 65535
-        p, q = g.endpoints[ids].T
-        swap = (code & 1) != 0
-        rows = torch.stack((ids, torch.where(swap, q, p), torch.where(swap, p, q), code >> 1), 1)
-        for order, options in g.by_width(rows):
-            kernels.replay[(len(order),)](
-                order, rows, g.near, *g.lookup(), t.root, t.state,
-                self.tree, self.bad, self.capacity, **options)
-        if int(self.bad):
+        # The sum now fits in the cache, hence all offsets fit in int32.
+        rows = ids.new_empty((len(ids), 4))
+        kind = ids.new_empty(len(ids), dtype=torch.uint8)
+        bins = ids.new_zeros(len(self.widths) + 1)
+        kernels.prepare[(triton.cdiv(len(ids), 128),)](
+            ids, counts.cumsum(0, dtype=torch.int32), g.choice, g.endpoints, t.state,
+            rows, kind, bins, start, len(ids), N_WIDTHS=len(self.widths), B=128)
+        order = kind.argsort(stable=True)
+        *sizes, overflow = bins.tolist()
+        if overflow:
+            raise MemoryError("Too many points are close to each other for an exact link search")
+        status = t.root.new_zeros(2)
+        begin = 0
+        for width, size in zip(self.widths, sizes):
+            if size:
+                kernels.replay[(size,)](
+                    order[begin:begin + size], rows, g.near, *g.lookup(), t.root, t.state,
+                    self.tree, status, self.capacity, WIDTH=width, LOOKUP=True,
+                    num_warps=min(32, max(1, width // 128)))
+                begin += size
+        kernels.number_roots[(triton.cdiv(total, 128),)](
+            self.tree[start:], t.keys, t.labels, status, total, len(t.keys),
+            len(t.keys).bit_length(), B=128)
+        failed, unknown = status.tolist()
+        if failed:
             raise RuntimeError("Rips H2 replay disagrees with the scanned link")
-        added = self.tree[start:start + total]
-        roots = (added[:, 1] == added[:, 2]).nonzero()[:, 0]
-        if len(roots):
-            value = (added[roots, 0].long() << 32) | added[roots, 1]
-            index = torch.searchsorted(t.keys, value)
-            if int(index.max()) >= len(t.keys) or not torch.equal(t.keys[index], value):
-                raise RuntimeError("Unnumbered root in Rips H2 replay")
-            added[roots, 2] = t.labels[index]
+        if unknown:
+            raise RuntimeError("Unnumbered root in Rips H2 replay")
         # Publish only after every kernel and the root relabelling on this stream.
-        t.state[ids, 1] = counts.int()
+        t.state[ids, 1] = counts
         self.live[self.n_live:self.n_live + len(ids)] = ids
         self.n_live += len(ids)
         self.used += total
@@ -236,14 +254,15 @@ class _Cache:
     def resolve(self, keys: Tensor) -> Tensor:
         # Keep answers by value: a later sub-batch may evict their entire table.
         y = self._query(keys)
-        missing = (y == _MISSING).nonzero()[:, 0]
-        if not len(missing):
+        if not self._has_misses():
             return y
+        self.bad.zero_()
+        missing = (y == _MISSING).nonzero()[:, 0]
         todo = keys[missing]
         ids = ((todo >> 17) & _EDGE_MASK).int().unique()
-        counts = -self.links.state[ids, 1].long()
-        if int(counts.min()) <= 0:
-            raise RuntimeError("Inconsistent Rips H2 cache miss")
+        # Only a negative count can produce _MISSING in parents. The state
+        # stays unchanged from the query until the capacity check below.
+        counts = -self.links.state[ids, 1]
         total = int(counts.sum())
         if total > self.capacity:
             if len(ids) == 1:
@@ -255,13 +274,23 @@ class _Cache:
         else:
             self._fill(ids, counts, total)
             y[missing] = self._query(todo)
-            if (y == _MISSING).any():
+            if self._has_misses():
                 raise RuntimeError("Incomplete Rips H2 replay")
         return y
 
 
 class _Split(Exception):
     """Retry a smaller column batch after releasing the overfull layer."""
+
+
+def cancel_pairs(entries: Tensor) -> Tensor:
+    """Sort and keep odd runs from at most 3 * 2**28 nonnegative Replay keys."""
+    if len(entries) < 2:
+        return entries
+    keys = entries.sort().values
+    keep = keys.new_empty(len(keys), dtype=torch.bool)
+    kernels.odd_runs[(triton.cdiv(len(keys), 128),)](keys, keep, len(keys), B=128)
+    return keys[keep]
 
 
 def _project(cache: _Cache, cells: Tensor, limit: int) -> Tensor:
@@ -276,29 +305,32 @@ def _project(cache: _Cache, cells: Tensor, limit: int) -> Tensor:
     if int(cache.bad):
         raise RuntimeError("Invalid Rips H2 chord")
     result = pending[:0].clone()
+    status = t.root.new_empty(3)
     while len(pending):
         size = len(pending)
         if size > limit:
             raise _Split
         parent = cache.resolve(pending)
         following = pending.new_empty(3 * size)
-        hits = pending.new_empty(size)
+        status.zero_()
         kernels.expand[(triton.cdiv(size, 128),)](
-            pending, parent, t.root, g.endpoints, *g.lookup(), t.mapping, following, hits,
-            cache.bad, size, len(t.mapping), B=128)
-        if int(cache.bad):
+            pending, parent, t.root, g.endpoints, *g.lookup(), t.mapping, following,
+            status, size, len(t.mapping), B=128)
+        active, hits, bad = status.tolist()
+        if bad:
             raise RuntimeError("Invalid Rips H2 face descent")
-        active = following[following >= 0]
-        keep = hits[hits >= 0]
-        del following, hits, parent, pending
-        if len(keep):
-            result = torch.cat((result, keep))
+        del parent, pending
+        # Both regions are sorted by cancel_pairs before their order matters.
+        if hits:
+            result = torch.cat((result, following[-hits:]))
+        # Keep just the live prefix so the sort can reuse the larger buffer.
+        pending = following[:active].clone()
+        del following
+        if len(result) >= limit:
+            result = cancel_pairs(result)
             if len(result) >= limit:
-                result = cancel_pairs(result)
-                if len(result) >= limit:
-                    raise _Split
-        pending = cancel_pairs(active) if len(active) else active
-        del active, keep
+                raise _Split
+        pending = cancel_pairs(pending)
     return cancel_pairs(result)
 
 

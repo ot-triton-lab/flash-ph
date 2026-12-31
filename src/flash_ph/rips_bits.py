@@ -201,9 +201,11 @@ def connected_suffix(points: Tensor, first: int, limit: float) -> bool:
             WORDS=lanes, TRIES=40, EXACT=False, num_warps=max(1, lanes // 256))
         left = (faces[start:stop, 0] < 0).nonzero()[:, 0].int() + start
         if len(left):
+            # The exact pass reads 32 ranks per word. Use one thread
+            # per word on wide links to limit per-thread local storage.
             kernels.connected_links[(len(left),)](
                 left, ends, torch.zeros_like(left), bits[-1:], ranks, faces, n, words, 0,
-                WORDS=lanes, TRIES=200, EXACT=True, num_warps=min(8, max(1, lanes // 32)))
+                WORDS=lanes, TRIES=200, EXACT=True, num_warps=max(1, lanes // 32))
             if (faces[left, 0] < 0).any():
                 return False
         base.copy_(bits[-1:])

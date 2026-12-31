@@ -119,3 +119,30 @@ def test_triangles_leave_one_projection(sign):
     for cutoff in (1.0, 1.125, 1.5):
         for u, v in zip(_cpu_edge_enumerate(x, len(x), cutoff), _brute_force(x, cutoff)):
             np.testing.assert_array_equal(u.numpy(), v)
+
+
+def test_parallel_lines_scan_third_axis():
+    m = 1024
+    t = torch.arange(m, dtype=torch.float32)
+    x = torch.cat([torch.stack((t.new_full(t.shape, a), t.new_full(t.shape, b), t), 1)
+                   for a in (0, m + 1) for b in (0, m)])
+    _, key, window = _scan_order(x.double().numpy(), 1.125)
+    candidates = np.searchsorted(key, key + window, side="right") - np.arange(1, len(x) + 1)
+    assert candidates.sum() < 6 * len(x)
+    i, j, distance = _cpu_edge_enumerate(x, len(x), 1.125)
+    assert len(i) == 4 * (m - 1)
+    assert (j == i + 1).all() and (j % m != 0).all() and (distance == 1).all()
+
+
+@pytest.mark.parametrize("d", [3, 4, 5])
+def test_outlier_hides_thin_axis(d):
+    # One isolated point accounts for the d-1 largest spans.
+    x = torch.zeros(513, d)
+    x[:-1, -1] = torch.arange(512)
+    x[-1, :-1] = torch.arange(513, 513 + d - 1)
+    x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(5))]
+    _, key, _ = _scan_order(x.double().numpy(), 1.125)
+    np.testing.assert_array_equal(key, np.sort(x[:, -1].numpy()))
+    for cutoff in (1., math.nextafter(1., math.inf)):
+        for a, b in zip(_cpu_edge_enumerate(x, len(x), cutoff), _brute_force(x, cutoff)):
+            np.testing.assert_array_equal(a.numpy(), b)

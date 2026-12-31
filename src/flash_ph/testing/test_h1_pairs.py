@@ -160,6 +160,86 @@ def test_each_reduction(name):
     assert found_any >= 3
 
 
+@pytest.mark.parametrize("n", [8192, 16385])
+def test_bounded_substitution(n, monkeypatch):
+    # The first column stores 1+1+1+2 as the value of birth 3. The last
+    # pivot comes from following 5 -> 4 -> 3 after 2 has already died.
+    first = np.array([1, 1, 1, 2, 3, (1 << 32) + 3, (1 << 32) + 4,
+                      (2 << 32) + 4, (2 << 32) + 5, (3 << 32) + 2])
+    middle = (np.arange(4, n - 1, dtype=np.int64) << 32) | np.arange(6, n + 1)
+    last = ((n - 1) << 32) | 5
+    rng = np.random.default_rng(382)
+    tail = ((n + np.arange(n, dtype=np.int64)) << 32)[:, None]
+    keys = np.r_[first, middle, last, (tail | np.sort(rng.integers(1, n + 1, (n, 80)), axis=1)).ravel()]
+    assert len(keys) > 32 * (2 * n)
+    expected = _h1_pairs._words(keys, n)
+    assert expected[:5].tolist() == [n - 1, 3, 0, 1, 2]
+    if n == 8192:
+        np.testing.assert_array_equal(_h1_pairs._packed(keys, n), expected)
+    np.testing.assert_array_equal(_h1_pairs._sparse(keys, n, True), expected)
+
+    def unexpected(*args):
+        pytest.fail("sparse trial should finish")
+
+    monkeypatch.setattr(_h1_pairs, "_packed", unexpected)
+    monkeypatch.setattr(_h1_pairs, "_words", unexpected)
+    for compact in (False, True):
+        found = killing_triangles(torch.arange(n), torch.from_numpy(keys - 1), n, 2 * n,
+                                  compact=compact)
+        np.testing.assert_array_equal(found.numpy(), expected)
+
+
+@pytest.mark.parametrize("n", [8192, 16385])
+def test_expansion_fallback(n):
+    # Only the first column saves a sum. Expanding it repeatedly exhausts
+    # the work budget with plenty of room left in the pool.
+    keys = ((np.arange(n, dtype=np.int64) << 32)[:, None] | np.arange(1, 65)).ravel()
+    original = keys.copy()
+    expected = np.full(n, -1, dtype=np.int64)
+    expected[63] = 0
+    assert _h1_pairs._sparse(keys, n, True) is None
+    np.testing.assert_array_equal(_h1_pairs._sparse(keys, n), expected)
+    np.testing.assert_array_equal(_h1_pairs._reduce(keys, n, dense=True), expected)
+    np.testing.assert_array_equal(keys, original)
+
+
+def test_prefix_expansion_limit():
+    # Each of four two-key columns expands the same 4,000 terms. The
+    # padding raises the total allowance above 16,000, well past the prefix.
+    n = 8192
+    terms = np.arange(1, 2001, dtype=np.int64)
+    first = np.r_[terms, 2001, (1 << 32) | terms, (1 << 32) | 2002]
+    repeat = (np.arange(2, 6)[:, None] << 32) | np.array([2001, 2002])
+    padding = (np.arange(6, n)[:, None] << 32) | np.ones((1, 64), dtype=np.int64)
+    keys = np.r_[first, repeat.ravel(), padding.ravel()]
+    assert _h1_pairs._sparse(keys, n, True) is None
+    expected = _h1_pairs._words(keys, n)
+    np.testing.assert_array_equal(_h1_pairs._sparse(keys, n), expected)
+    np.testing.assert_array_equal(_h1_pairs._reduce(keys, n, dense=True), expected)
+
+
+def test_singleton_trial_limit():
+    # Many distinct births enter the same long chain. Path compression
+    # of the first birth does not shorten the walks from the others.
+    n = 257
+    x = np.arange(2, n + 1, dtype=np.int64)
+    columns = np.column_stack((np.minimum(x - 1, 129), x))
+    keys = np.r_[(((x - 2) << 32)[:, None] | columns).ravel(), ((n - 1) << 32) | x[x > 129]]
+    assert _h1_pairs._sparse(keys, n, True) is None
+    np.testing.assert_array_equal(_h1_pairs._sparse(keys, n), _h1_pairs._packed(keys, n))
+
+
+def test_trial_pool_limit():
+    # Every column has its own pivot. There are no substitutions.
+    n = 16384
+    col = np.arange(80, dtype=np.int64)
+    keys = ((col << 32)[:, None] | (128 * col[:, None] + np.arange(1, 129))).ravel()
+    expected = np.full(n, -1, dtype=np.int64)
+    expected[128 * col + 127] = col
+    assert _h1_pairs._sparse(keys, n, True) is None
+    np.testing.assert_array_equal(_h1_pairs._reduce(keys, n, dense=True), expected)
+
+
 def test_cancel_pairs():
     entries = torch.tensor([5, 3, 5, 5, 1, 3, 9])
     assert cancel_pairs(entries).tolist() == [1, 5, 9]
