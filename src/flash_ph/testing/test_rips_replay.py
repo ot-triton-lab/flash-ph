@@ -214,6 +214,25 @@ def test_cone_empty_filtration_skips_index(monkeypatch):
     assert len(g.near_rank) == len(g.order) == 0
 
 
+def test_cone_screen_preserves_record_capacity(monkeypatch):
+    # Screening removes only rows that emit nothing. All the extra roots and
+    # chords in a full batch can come from the remaining quarter of its rows.
+    n = 1 << 20
+    g = SimpleNamespace(order=torch.arange(n, dtype=torch.int32), length=range(n),
+                        rows=lambda ids: ids, by_width=lambda rows: ())
+    monkeypatch.setattr(replay, "_residual_rows", lambda g, rows, words, index: rows[:n // 4])
+    capacities = []
+
+    def reserve(launch, columns, device, capacity, *, most):
+        capacities.append(capacity)
+        return torch.empty((0, columns), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(replay, "emit", reserve)
+    replay._scan_ranges(g, None)
+    replay._scan_ranges(g, object())
+    assert capacities == [n // 32, n // 32]
+
+
 @cuda
 def test_cone_rechecks_the_same_batch_after_too_many_records(monkeypatch):
     # The first two four-vertex components each emit one extra root. The final

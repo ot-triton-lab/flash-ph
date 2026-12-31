@@ -94,6 +94,7 @@ def _scan_ranges(g: CompactGraph, index) -> tuple[Tensor, list[Tensor]]:
         end = min(len(g.order), begin + batch)
         ranks = g.order[begin:end]
         rows = g.rows((ranks < len(words)).nonzero()[:, 0] + begin)
+        capacity = min(_RECORDS, max(1 << 14, len(rows) // 32))
         if index is not None:
             rows = _residual_rows(g, rows, words, index)
             if not len(rows):
@@ -114,7 +115,6 @@ def _scan_ranges(g: CompactGraph, index) -> tuple[Tensor, list[Tensor]]:
                     CERTIFY=certify, **options)
 
         try:
-            capacity = min(_RECORDS, max(1 << 14, len(rows) // 32))
             records = emit(launch, 3, words.device, capacity, most=_RECORDS)
         except TooMany:
             if end - begin == 1:
