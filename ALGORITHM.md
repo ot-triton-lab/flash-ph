@@ -1254,6 +1254,10 @@ round to the same float32 value during conversion remain indistinguishable.
 - Edges of equal length are ordered by their colex index. Automatic diagrams use the
   order of the tiles instead, and beyond the graph the numbers of the points. That does not
   change the diagram. Repeated points are merged first, which only adds zero H0 bars.
+- For at most 128 distinct sites in at most 256 coordinates, automatic diagrams
+  can refine events involving one very distant site near a rounding boundary.
+  The host checks Čech radii against the original cutoff with integer arithmetic.
+  Rips keeps the float64 cutoff test and refines only the displayed merge length.
 - Čech ball values are computed in float64 from the squares of the sides, and radii are rounded
   once to float32. For triangles with squared sides $a, b \le L$ and $t = a + b - L > 0$, the value
   is $q = 4abL / (4ab - t^2)$. The remainder $q t^2 - 4ab\,(q - L)$ of this division, computed with

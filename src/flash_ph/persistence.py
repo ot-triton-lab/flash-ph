@@ -133,11 +133,11 @@ def rips_persistence(
         ]
 
     if backend == "auto":
-        from flash_ph._remote import combine, separated
+        from flash_ph._remote import refine
 
-        split = separated(points, max_edge_length, max_dim, cech=False)
-        if split is not None:
-            return combine(points, split, lambda x: rips_persistence(x, max_edge_length, max_dim))
+        result = refine(points, max_edge_length, max_dim, cech=False)
+        if result is not None:
+            return result
 
     if backend == "replay":
         from flash_ph.automatic import diagrams
@@ -224,11 +224,11 @@ def cech_persistence(
     points = _as_points(points)
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")
-    from flash_ph._remote import combine, separated
+    from flash_ph._remote import refine
 
-    split = separated(points, radius, max_dim, cech=True)
-    if split is not None:
-        return combine(points, split, lambda x: cech_persistence(x, radius, max_dim))
+    result = refine(points, radius, max_dim, cech=True)
+    if result is not None:
+        return result
 
     from flash_ph.cech import Cech
     from flash_ph.automatic import diagrams
@@ -236,7 +236,8 @@ def cech_persistence(
     # Repeated points meet at radius 0, also if this square underflows.
     cutoff = max(4 * radius * radius, 5e-324) if radius else 0.0
     with torch.cuda.device(points.device):
-        return diagrams(Cech, points, cutoff, max_dim, prefer_prefix=radius == float("inf"))
+        return diagrams(Cech, points, cutoff, max_dim, prefer_prefix=radius == float("inf"),
+                        input_cutoff=radius)
 
 
 def _pair_filtration(points, max_edge_length, max_dim) -> RipsFiltration:

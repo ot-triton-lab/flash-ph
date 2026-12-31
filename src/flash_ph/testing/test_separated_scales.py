@@ -184,7 +184,7 @@ def test_farther_edge_crosses_rounding_boundary(cut, death):
 
 
 @pytest.mark.parametrize("k", [2, 3])
-@pytest.mark.parametrize("count,copies", [(64, 1), (8, 15)])
+@pytest.mark.parametrize("count,copies", [(64, 1), (8, 15), (64, 64)])
 @pytest.mark.parametrize("r", [MID, math.inf])
 @pytest.mark.parametrize("cech", [False, True])
 def test_remote_copies(k, count, copies, r, cech):
@@ -212,6 +212,39 @@ def test_remote_copies(k, count, copies, r, cech):
         for got, want in zip(out, truth):
             assert got.device == points.device
             torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("n", [128, 129, 4352])
+def test_rips_copies_across_screen_limit(n):
+    # The second coordinate pushes the length just above a float32 midpoint.
+    x = torch.tensor([[1., 2.**-28]], dtype=torch.float32, device="cpu").repeat(n, 1)
+    x[-1] = torch.tensor([-2.**-24, 0.], dtype=x.dtype)
+    h0, = rips_persistence(x, math.inf, 0)
+    assert h0[:, 1].tolist() == [0.] * (n - 2) + [1 + 2.**-23, math.inf]
+
+
+def test_excess_site_in_last_cpu_block():
+    from flash_ph._remote import separated
+
+    x = torch.zeros((4352, 1), dtype=torch.float32, device="cpu")
+    x[:127, 0] = torch.arange(127)
+    x[127, 0] = 2.**28
+    x[-1, 0] = 127
+    cut = 2.**28 - 126
+    assert separated(x[:-1], cut, 0, cech=False) is not None
+    assert separated(x, cut, 0, cech=False) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("n", [128, 129])
+@pytest.mark.parametrize("r", [math.nextafter(.5, 0.), .5, math.nextafter(.5, math.inf)])
+def test_cech_copies_across_screen_limit(n, r):
+    # Exact radius 1/2 - 2**-55 lies strictly between the first two cuts.
+    x = torch.ones((n, 1), dtype=torch.float32, device="cuda")
+    x[0] = 2.**-54
+    h0, = cech_persistence(x, r, 0)
+    death = .5 if r >= .5 else math.inf
+    assert h0[:, 1].tolist() == [0.] * (n - 2) + [death, math.inf]
 
 
 def test_first_cluster_indices_keep_subnormals_and_merge_signed_zeros():

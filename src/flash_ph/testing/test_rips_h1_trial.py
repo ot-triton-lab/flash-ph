@@ -79,9 +79,16 @@ def test_wider_trial_retries_with_original_state(monkeypatch, error):
 
 
 def test_overflow_is_not_an_unbounded_request(monkeypatch):
-    monkeypatch.setattr(automatic, "diagrams", lambda kind, points, cutoff, dim: cutoff)
+    seen = []
+
+    def observe(kind, points, cutoff, dim, *, input_cutoff):
+        seen.append(input_cutoff)
+        return cutoff
+
+    monkeypatch.setattr(automatic, "diagrams", observe)
     assert math.isfinite(rips_h1(torch.empty(1, 3), 1e300, 1))
     assert math.isinf(rips_h1(torch.empty(1, 3), math.inf, 1))
+    assert seen == [1e300, math.inf]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
