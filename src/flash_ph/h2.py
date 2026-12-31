@@ -182,17 +182,17 @@ def _settled(late: Late, graph: Graph, limit: float) -> bool:
     """Prove that no triangle from the limit on can end an H1 or start an H2 class."""
     kind, n, E = late.kind, late.n, len(graph.length)
     pairs = n * (n - 1) // 2
-    few = kind.lune and pairs <= min(planner.LARGE_PAIRS, _WHOLE * E, planner.edge_budget(late.points))
+    fits = kind.lune and pairs <= min(planner.LARGE_PAIRS, planner.edge_budget(late.points))
+    few = fits and pairs <= _WHOLE * E
     most = 2 * pairs if few else _SEARCH * planner.blocks_for(4 * E, n)
     found = h1._beyond(graph, limit, late, most, kind.critical_triangles)
     if found is not None:
         return not len(found[1])
     if not few:
-        # The next graph targets four times as many edges. If that brings
-        # all pairs within reach, try certifying the suffix without building
-        # its link forests. If the extra workspace does not fit, grow as usual.
-        if (kind.lune and late.cutoff == math.inf
-                and planner.LARGE_PAIRS < pairs <= _WHOLE * 4 * E):
+        # The next graph targets four times as many edges. If the full
+        # graph exceeds either limit, the cheaper connectivity check may
+        # still fit. It has its own workspace guard.
+        if kind.lune and late.cutoff == math.inf and not fits and pairs <= _WHOLE * 4 * E:
             try:
                 return rips_bits.connected_suffix(late.points, E, limit)
             except torch.cuda.OutOfMemoryError:
