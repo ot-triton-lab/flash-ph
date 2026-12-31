@@ -14,7 +14,6 @@ from torch import Tensor
 import triton
 
 from flash_ph import edges, h1, h2, rips_stream
-from flash_ph._h1_pairs import cancel_pairs
 from flash_ph.graph import table_size
 from flash_ph.kernels import rips_h2, rips_replay as kernels
 from flash_ph.late import Late, TooMany, emit
@@ -209,6 +208,16 @@ class _Split(Exception):
     """Retry a smaller column batch after releasing the overfull layer."""
 
 
+def cancel_pairs(entries: Tensor) -> Tensor:
+    """Sort and keep odd runs from at most 3 * 2**28 nonnegative Replay keys."""
+    if len(entries) < 2:
+        return entries
+    keys = entries.sort().values
+    keep = keys.new_empty(len(keys), dtype=torch.bool)
+    kernels.odd_runs[(triton.cdiv(len(keys), 128),)](keys, keep, len(keys), B=128)
+    return keys[keep]
+
+
 def _project(cache: _Cache, cells: Tensor, limit: int) -> Tensor:
     t = cache.links
     g = t.graph
@@ -221,29 +230,32 @@ def _project(cache: _Cache, cells: Tensor, limit: int) -> Tensor:
     if int(cache.bad):
         raise RuntimeError("Invalid Rips H2 chord")
     result = pending[:0].clone()
+    status = t.root.new_empty(3)
     while len(pending):
         size = len(pending)
         if size > limit:
             raise _Split
         parent = cache.resolve(pending)
         following = pending.new_empty(3 * size)
-        hits = pending.new_empty(size)
+        status.zero_()
         kernels.expand[(triton.cdiv(size, 128),)](
-            pending, parent, t.root, g.endpoints, *g.lookup(), t.mapping, following, hits,
-            cache.bad, size, len(t.mapping), B=128)
-        if int(cache.bad):
+            pending, parent, t.root, g.endpoints, *g.lookup(), t.mapping, following,
+            status, size, len(t.mapping), B=128)
+        active, hits, bad = status.tolist()
+        if bad:
             raise RuntimeError("Invalid Rips H2 face descent")
-        active = following[following >= 0]
-        keep = hits[hits >= 0]
-        del following, hits, parent, pending
-        if len(keep):
-            result = torch.cat((result, keep))
+        del parent, pending
+        # Both regions are sorted by cancel_pairs before their order matters.
+        if hits:
+            result = torch.cat((result, following[-hits:]))
+        # Keep just the live prefix so the sort can reuse the larger buffer.
+        pending = following[:active].clone()
+        del following
+        if len(result) >= limit:
+            result = cancel_pairs(result)
             if len(result) >= limit:
-                result = cancel_pairs(result)
-                if len(result) >= limit:
-                    raise _Split
-        pending = cancel_pairs(active) if len(active) else active
-        del active, keep
+                raise _Split
+        pending = cancel_pairs(pending)
     return cancel_pairs(result)
 
 

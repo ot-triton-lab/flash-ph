@@ -1,11 +1,15 @@
 """The opt-in parent replay path, including checks before global reduction."""
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
+from flash_ph.kernels.rips_replay import _invalid_faces
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
 
@@ -51,6 +55,129 @@ def test_numbered_rows(width):
     keys = c << 32 | r
     direct = killing_triangles(rows, keys, len(rows), width)
     assert torch.equal(killing_triangles(rows, keys, len(rows), width, compact=True), direct)
+
+
+@cuda
+def test_cancel_runs_across_programs():
+    lengths = torch.tensor([1, 2, 3, 4, 5, 126, 127, 128, 129, 255, 256, 257, 2048, 4097])
+    keys = torch.arange(len(lengths))
+    keys[-1] = torch.iinfo(torch.int64).max
+    entries = keys.repeat_interleave(lengths).flip(0).cuda()
+    assert torch.equal(replay.cancel_pairs(entries).cpu(), keys[lengths % 2 == 1])
+    assert torch.equal(replay.cancel_pairs(entries[:1]), entries[:1])
+    assert not len(replay.cancel_pairs(entries[:0]))
+
+
+@cuda
+@pytest.mark.parametrize("length", [2**16, 2**16 + 1])
+def test_cancel_one_run_filling_layer(length):
+    entries = torch.full((length,), 17, dtype=torch.int64, device="cuda")
+    assert torch.equal(replay.cancel_pairs(entries), entries[:length % 2])
+
+
+@pytest.fixture
+def layer_graph():
+    x = torch.arange(5, dtype=torch.float32, device="cuda")[:, None]
+    limit = edges.squared(5.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    rank = {tuple(pair): i for i, pair in enumerate(g.endpoints.tolist())}
+    return g, rank, g.order.new_full((len(g.length),), 3)
+
+
+@cuda
+@pytest.mark.parametrize("pattern", [(2,), (-2,), (2, 3, -1, -2)])
+def test_expand_regions(layer_graph, pattern):
+    """All faces, all hits, then mixed reservations across three programs."""
+    g, rank, root = layer_graph
+    n, e = 259, rank[0, 4]
+    cols = torch.arange(n, device=root.device) + (1 << 17) - n
+    keys = (cols << 46) | (e << 17) | 1
+    parent = root.new_tensor([pattern[i % len(pattern)] for i in range(n)])
+    mapping = root.new_tensor([0, 17])
+    out = keys.new_full((3 * n,), -7)
+    status = root.new_zeros(3)
+    replay.kernels.expand[(3,)](keys, parent, root, g.endpoints, *g.lookup(), mapping,
+                                out, status, n, len(mapping), B=128)
+    active, hits, bad = status.tolist()
+    faces, terminal = [], []
+    for col, y in zip(cols.tolist(), parent.tolist()):
+        if y > 0:
+            # In the line 0..4 the outer edge 04 owns the current face.
+            faces.extend([(col << 46) | (rank[0, y] << 17) | 1,
+                          (col << 46) | (rank[1, 4] << 17) | y])
+            if y != 3:
+                faces.append((col << 46) | (e << 17) | y)
+        elif y == -2:
+            terminal.append((col << 32) | 17)
+    assert (active, hits, bad) == (len(faces), len(terminal), 0)
+    assert sorted(out[:active].tolist()) == sorted(faces)
+    assert sorted(out[3 * n - hits:].tolist()) == sorted(terminal)
+    assert (out[active:3 * n - hits] == -7).all()
+
+
+@cuda
+def test_expand_rejects_missing_parent(layer_graph):
+    g, rank, root = layer_graph
+    keys = root.new_tensor([(rank[0, 4] << 17) | 1], dtype=torch.int64)
+    # An unresolved cache miss complements to INT32_MAX in the row lookup.
+    parent = root.new_tensor([-(1 << 31)])
+    out = keys.new_full((3,), -7)
+    status = root.new_zeros(3)
+    replay.kernels.expand[(1,)](keys, parent, root, g.endpoints, *g.lookup(),
+                                root.new_tensor([17]), out, status, 1, 1, B=128)
+    assert status.tolist() == [0, 0, 8]
+    assert out.tolist() == [-7, -7, -7]
+
+
+@cuda
+def test_expand_rejects_truncated_mapping(layer_graph):
+    g, rank, root = layer_graph
+    cells = root.new_tensor([[rank[0, 4], 1, 2]])
+    links = SimpleNamespace(graph=g, root=root, mapping=root.new_tensor([1]))
+    cache = SimpleNamespace(links=links, bad=root.new_zeros(1),
+                            resolve=lambda keys: root.new_full((len(keys),), -2))
+    with pytest.raises(RuntimeError, match="face descent"):
+        replay._project(cache, cells, 16)
+
+
+@cuda
+@pytest.mark.parametrize("corner", [0, 4])
+def test_negative_face_sets_seed_and_expand_flags(layer_graph, corner):
+    g, rank, root = layer_graph
+    e = rank[0, 4]
+    cells = root.new_tensor([[e, 1, 2]])
+    # The negative-rank check sees only the face's leading rank, the maximum
+    # of its three edge ranks. Corrupt all three to make that maximum negative.
+    for pair in ((corner, 1), (corner, 2), (1, 2)):
+        g.rank.masked_fill_(g.rank == rank[tuple(sorted(pair))], -1)
+    out = root.new_empty(4, dtype=torch.int64)
+    bad = root.new_zeros(1)
+    replay.kernels.seed[(1,)](cells, g.endpoints, *g.lookup(), out, bad, 1, B=128)
+    assert int(bad) == 2
+    keys = out.new_tensor([(e << 17) | 1])
+    status = root.new_zeros(3)
+    replay.kernels.expand[(1,)](keys, root.new_tensor([2]), root, g.endpoints, *g.lookup(),
+                                root.new_tensor([1]), out, status, 1, 1, B=128)
+    assert int(status[2]) == 4
+
+
+@triton.jit
+def _check_third_face(W, BAD):
+    i = tl.arange(0, 4)
+    lower = tl.zeros([4], tl.int64)
+    edge = tl.full([4], 5, tl.int32)
+    tl.store(BAD + i, _invalid_faces(lower, lower, tl.load(W + i), edge, 2))
+
+
+@cuda
+def test_third_face_requires_owner_and_opposite_vertex():
+    # The faces share edges. Supply w independently so u and v stay valid.
+    w = torch.tensor([(5 << 32) | 2, (4 << 32) | 2, (6 << 32) | 2, (5 << 32) | 3],
+                     dtype=torch.int64, device="cuda")
+    bad = torch.empty_like(w, dtype=torch.bool)
+    _check_third_face[(1,)](w, bad)
+    assert bad.tolist() == [False, True, True, True]
 
 
 @cuda
@@ -181,3 +308,12 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     full = h2._flow(ref, ends, z._replace(tree=table), cells)
     projected = replay._block(cache, cells, 8) - 1
     assert torch.equal(projected, full)
+    # Reserve faces and hits from several programs in a single layer. Equal
+    # triangles in different local columns must survive independently.
+    cache.clear()
+    cache = replay._Cache(links, int(z.start[:, 1].sum()))
+    copies = max(2, 128 // len(cells) + 1)
+    offsets = (torch.arange(copies, device=x.device) * len(cells)) << 32
+    expected = (offsets[:, None] + full).flatten()
+    projected = replay._project(cache, cells.repeat(copies, 1), replay._LAYER) - 1
+    assert torch.equal(projected, expected)
