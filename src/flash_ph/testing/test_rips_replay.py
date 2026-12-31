@@ -234,8 +234,12 @@ def test_cone_rechecks_the_same_batch_after_too_many_records(monkeypatch):
     decisions = []
 
     def watch(graph, rows, words, index):
+        includes_last = (rows[:, 0] == len(order) - 1).any()
+        if includes_last:
+            words[-1] = -1
         left = screen(graph, rows, words, index)
-        if (rows[:, 0] == len(order) - 1).any():
+        if includes_last:
+            assert not (left[:, 0] == len(order) - 1).any()
             decisions.append(int(words[-1]))
         return left
 
@@ -629,6 +633,60 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     assert torch.equal(projected, full)
 
 
+def _check_cone_projection(g, old, words, records, certified):
+    """Compare the new star with that same star in a stored forest."""
+    root, state = replay._parent_state(words.clone())
+    prior = (old & replay._VERTEX_MASK) - 1
+    changed = (root != prior).nonzero()[:, 0]
+    assert len(changed) and certified[changed].all() and (prior[changed] >= 0).all()
+    assert torch.equal(words[~certified], old[~certified])
+    assert (root[certified] >= 0).all() and not state[certified, 1].any()
+
+    # Independent of the precomputed codes and of the GPU rank lookup.
+    ends = g.ends(slice(len(root)))
+    seen = [dict() for _ in range(g.n)]
+    faces = replay._witnesses(g, words).tolist()
+    queries, expected = [], []
+    for e, ((p, q), accepted, c, swap) in enumerate(zip(
+            ends.tolist(), certified.tolist(), root.tolist(), (g.choice & 1).tolist())):
+        if accepted:
+            link = seen[p].keys() & seen[q].keys()
+            assert c in link and link - {c} <= seen[c].keys()
+            witness = [seen[p][c], seen[q][c]]
+            assert faces[e] == (witness[::-1] if swap else witness)
+            for v in sorted(link):
+                queries.append((e << 17) | v)
+                expected.append(c)
+        seen[p][q] = seen[q][p] = e
+
+    # A certified star never emits a root or a chord. In the stored
+    # reference keep all other ranges and their original numbering.
+    stored = rips_stream.search(copy(g), ends, len(ends) + 1)
+    assert torch.equal(prior, stored.root) and len(stored.cells)
+    start = stored.start.clone()
+    start[certified] = 0
+    assert torch.equal(start[:, 1], -state[:, 1])
+    reference = stored._replace(tree=stored.tree.restore(), root=root, start=start)
+
+    extra = records[records[:, 0] >= 0]
+    h2.number(g, ends, extra, torch.arange(len(extra), device=root.device), lambda a, *_: a)
+    keys, order = ((extra[:, 0].long() << 32) | extra[:, 1]).sort()
+    labels = extra[order, 2].contiguous()
+    mapping = torch.arange(1, len(extra) + 1, device=root.device, dtype=torch.int32)
+    cache = replay._Cache(replay._Links(g, root, state, keys, labels, mapping), g.degree)
+    assert cache.resolve(root.new_tensor(queries, dtype=torch.int64)).tolist() == expected
+    assert cache.used == 0
+
+    # Include a valid tetrahedron through every replaced root, even if
+    # the ordinary chord set would never query a given edge.
+    rank = g.ranks(prior[changed], root[changed])
+    assert ((rank >= 0) & (rank < changed)).all()
+    probes = torch.stack((changed.int(), prior[changed], root[changed]), dim=1)
+    cells = torch.cat((stored.cells, probes))
+    full = h2._flow(g, ends, reference, cells)
+    assert torch.equal(replay._block(cache, cells, 1 << 16) - 1, full)
+
+
 @cuda
 @pytest.mark.parametrize("trials", [1, 8])
 def test_cone_replay_with_changed_roots_and_chords(monkeypatch, trials):
@@ -638,6 +696,7 @@ def test_cone_replay_with_changed_roots_and_chords(monkeypatch, trials):
     tiles = edges.near_tiles(x, limit)[0]
     g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
     monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
+    monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
     monkeypatch.setattr(replay, "_BATCH", 31)
     monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
     old, expected = replay._scan(copy(g))
@@ -655,26 +714,9 @@ def test_cone_replay_with_changed_roots_and_chords(monkeypatch, trials):
     monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
     with monkeypatch.context() as active:
         active.setattr(replay, "_residual_rows", observe)
-        words, records = replay._scan(g)
-    assert torch.equal(words[~certified], old[~certified])
+        words, records = replay._scan(copy(g))
     assert sorted(records.tolist()) == sorted(expected.tolist())
-
-    # Each displaced root is a link vertex. It must attach directly to
-    # the new apex by a strictly earlier edge, with no table refill.
-    prior = (old & replay._VERTEX_MASK) - 1
-    root, state = replay._parent_state(words.clone())
-    assert (root[certified] >= 0).all() and not state[certified, 1].any()
-    changed = (prior != root).nonzero()[:, 0]
-    assert len(changed) and certified[changed].all() and (prior[changed] >= 0).all()
-    rank = g.ranks(prior[changed], root[changed])
-    assert ((rank >= 0) & (rank < changed)).all()
-    empty = root.new_empty(0)
-    links = replay._Links(g, root, state, empty.long(), empty, empty)
-    cache = replay._Cache(links, g.degree)
-    keys = (changed << 17) | prior[changed].long()
-    assert torch.equal(cache.resolve(keys), root[changed])
-    assert cache.used == 0
-
+    _check_cone_projection(g, old, words, records, certified)
     ref = full_complex("rips", x, radius / 2, max_dim=2)
     result = rips_persistence(x, radius, 2, backend="replay")
     assert bars(result) == ref
