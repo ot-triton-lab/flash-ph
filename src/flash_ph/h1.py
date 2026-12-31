@@ -32,9 +32,6 @@ from flash_ph.graph import Graph
 from flash_ph.kernels import gradient as kernels
 from flash_ph.late import Late, TooMany, emit
 
-# For small inputs, try a short search for late triangles first.
-_FEW = 1 << 14
-_QUICK = 1 << 21
 # Fewest late triangles in the first part whose boundaries are computed.
 _SOME = 1 << 12
 # Entries for one triangle in the program that computes boundaries, a power of two from 4 on,
@@ -237,9 +234,8 @@ def _extend(
 
 def unbounded_rips_3d(late: Late) -> tuple[Tensor, Tensor]:
     """Try a wider first graph to avoid having to search a second one."""
-    target = 40 * late.n
-    if (1 << 17 <= late.n <= 1 << 20 and late.usable
-            and 2 * target <= planner.edge_budget(late.points)):
+    target = planner.rips_trial_size(late)
+    if target is not None:
         try:
             # The quantile can overshoot, especially on a large tie group.
             # Keep any cached work for this attempt out of the fallback.
@@ -279,7 +275,8 @@ def h0_h1(late: Late, *, first_pairs: int | None = None) -> tuple[Tensor, Tensor
         if limit == cutoff or pairs.done():
             break
         # Few points get a short search for the triangles that end the other classes first.
-        found = late.n <= _FEW and _extend(pairs, graph, limit, (cutoff,), late, tail, _QUICK)
+        found = late.n <= planner.QUICK_POINTS and _extend(
+            pairs, graph, limit, (cutoff,), late, tail, planner.QUICK_BLOCKS)
         if not found:
             stops, most, longer = planner.h1_extension(late, pairs, E, limit, lengths, h0_h1)
             found = _extend(pairs, graph, limit, stops, late, tail, most)

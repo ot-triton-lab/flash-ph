@@ -1,10 +1,11 @@
-"""Graph sizes and search budgets for automatic H0, H1 and H2.
+"""Solver selection, graph sizes and search budgets for automatic H0, H1 and H2.
 
 Limits are squared distances in both filtrations. Sampling controls work.
 The solvers still decide when all classes have been accounted for.
 """
 from __future__ import annotations
 
+from enum import Enum, auto
 import math
 from typing import NamedTuple
 
@@ -33,6 +34,90 @@ _STREAM_EDGES = 1 << 26
 _SHARE = 0.7
 # Number of points used to estimate when the remaining classes die.
 _SAMPLE = 512
+
+# Effective sizes after removing duplicates, outliers and constant axes.
+COVER_MIN = 1 << 16
+_COVER_MAX = 1 << 22
+_WIDE_MIN, _WIDE_MAX = 1 << 17, 1 << 20
+_WIDE_EDGES = 40
+# Work budgets for the quick H1 extension and the H2 triangle search.
+QUICK_BLOCKS = 1 << 21
+QUICK_POINTS = 1 << 14
+_SEARCH = 16
+
+
+class Strategy(Enum):
+    """First attempt for a prepared point cloud. A heuristic never proves completion."""
+
+    H0 = auto()
+    H1 = auto()
+    H2 = auto()
+    REPLAY = auto()
+    WIDE_RIPS_H1 = auto()
+    PLANAR_CECH = auto()
+    DENSE_CECH_H2 = auto()
+    CECH_COVER = auto()
+    RIPS_COVER = auto()
+
+
+def strategy(
+    late: Late, max_dim: int, *, unbounded: bool, replay: bool = False,
+    has_outliers: bool = False, prefer_prefix: bool = False,
+    cech_min: int = COVER_MIN, rips_min: int = COVER_MIN,
+) -> Strategy:
+    """Choose the first attempt without allocating a graph.
+
+    The unbounded flag records the request before relaxing large finite cutoffs.
+    A Rips H2 cover only requires the effective cutoff to be infinite.
+    The dense Čech prefix requires explicit opt-in from the public API.
+    """
+    if replay:
+        return Strategy.REPLAY
+    if not max_dim:
+        return Strategy.H0
+    rips = late.kind.lune
+    if max_dim == 2 and not rips:
+        if late.d < 3:
+            return Strategy.PLANAR_CECH
+        if prefer_prefix and late.d >= 4 and late.cutoff == math.inf:
+            return Strategy.DENSE_CECH_H2
+    if late.d == 3 and late.points.is_cuda:
+        if rips and max_dim == 1 and unbounded and not has_outliers:
+            return Strategy.WIDE_RIPS_H1
+        if late.points.dtype == torch.float32 and late.n <= _COVER_MAX:
+            if not rips and unbounded and late.n >= cech_min:
+                return Strategy.CECH_COVER
+            if rips and max_dim == 2 and late.cutoff == math.inf and late.n >= rips_min:
+                return Strategy.RIPS_COVER
+    return Strategy.H2 if max_dim == 2 else Strategy.H1
+
+
+def rips_trial_size(late: Late) -> int | None:
+    """A wider Rips H1 trial needs room for ties and quantile overshoot."""
+    if _WIDE_MIN <= late.n <= _WIDE_MAX and late.usable:
+        target = _WIDE_EDGES * late.n
+        if 2 * target <= edge_budget(late.points):
+            return target
+    return None
+
+
+class SuffixPlan(NamedTuple):
+    blocks: float
+    whole_graph: bool
+    check_links: bool
+
+
+def h2_suffix(late: Late, edge_count: int, whole_factor: int) -> SuffixPlan:
+    """Budget the late scan and choose a fallback if its result is inconclusive."""
+    n = late.n
+    pairs = n * (n - 1) // 2
+    fits = late.kind.lune and pairs <= min(LARGE_PAIRS, edge_budget(late.points))
+    if fits and pairs <= whole_factor * edge_count:
+        return SuffixPlan(2 * pairs, True, False)
+    # The next graph targets four times the current number of edges.
+    check = (late.kind.lune and late.cutoff == math.inf and not fits
+             and pairs <= whole_factor * 4 * edge_count)
+    return SuffixPlan(_SEARCH * blocks_for(4 * edge_count, n), False, check)
 
 
 def first_size(n: int) -> int:

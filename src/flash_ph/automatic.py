@@ -11,11 +11,12 @@ from flash_ph.boruvka import spanning_forest
 from flash_ph.edges import pair_squares
 from flash_ph.h1 import h0_h1, unbounded_rips_3d
 from flash_ph.late import Late
+from flash_ph.planner import Strategy
 
 # Fewer points than this are inexpensive even with one distant point.
 _MOST_FAR = 64
 # Amortize a spatial subdivision over a large graph.
-_CECH_MIN = 1 << 16
+_CECH_MIN = planner.COVER_MIN
 
 
 def _h0(late: Late) -> Tensor:
@@ -107,6 +108,36 @@ def _cech_prefix(late: Late, max_dim: int):
     return result
 
 
+def _solve(late: Late, max_dim: int, *, replay: bool, unbounded: bool,
+           has_outliers: bool, prefer_prefix: bool) -> tuple[Tensor, ...]:
+    """Execute the selected strategy and fall back on the original request."""
+    from flash_ph import h2
+
+    plan = planner.strategy(
+        late, max_dim, unbounded=unbounded, replay=replay, has_outliers=has_outliers,
+        prefer_prefix=prefer_prefix, cech_min=_CECH_MIN, rips_min=h2._COVER_MIN)
+    if plan is Strategy.REPLAY:
+        from flash_ph.rips_replay import solve
+
+        return solve(late)
+    if plan is Strategy.H0:
+        return (_h0(late),)
+    if plan is Strategy.WIDE_RIPS_H1:
+        return unbounded_rips_3d(late)
+    if plan is Strategy.CECH_COVER:
+        try:
+            result = _cech_prefix(late, max_dim)
+        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
+            # Release the optional graph before the planner checks free memory.
+            pass
+        else:
+            if result is not None:
+                return result
+    if max_dim == 1:
+        return h0_h1(late)
+    return h2.solve(late, plan)
+
+
 def diagrams(
     kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False, prefer_prefix=False,
 ) -> list[Tensor]:
@@ -140,34 +171,9 @@ def diagrams(
     if len(points) ** 2 // 2 > planner.TRIAL_PAIRS:
         points = points[edges.spatial_order(points)].contiguous()
     late = Late(kind, points, cutoff)
-    prefix = None
-    if (unbounded and max_dim and not kind.lune and late.d == 3 and not replay
-            and _CECH_MIN <= late.n <= 1 << 22 and points.is_cuda
-            and points.dtype == torch.float32):
-        try:
-            prefix = _cech_prefix(late, max_dim)
-        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
-            # Let the optional graph go before the ordinary planner checks free memory.
-            pass
     try:
-        if prefix is not None:
-            merges, *found = prefix
-        elif replay:
-            from flash_ph.rips_replay import solve
-
-            merges, *found = solve(late)
-        elif max_dim == 2:
-            from flash_ph.h2 import h0_h1_h2
-
-            # Keep the caller's intent even when a large finite cutoff
-            # was promoted to infinity or overflowed on squaring.
-            merges, *found = h0_h1_h2(late, prefer_prefix=prefer_prefix)
-        elif max_dim and unbounded and kind.lune and late.d == 3 and points.is_cuda and not far:
-            merges, *found = unbounded_rips_3d(late)
-        elif max_dim:
-            merges, *found = h0_h1(late)
-        else:
-            merges, found = _h0(late), []
+        merges, *found = _solve(late, max_dim, replay=replay, unbounded=unbounded,
+                                has_outliers=bool(far), prefer_prefix=prefer_prefix)
     except torch.cuda.OutOfMemoryError as error:
         raise MemoryError("The diagrams need more memory, please set a smaller cutoff") from error
     merges = torch.cat((kind.unit(merges), *far))
