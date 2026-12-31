@@ -231,4 +231,9 @@ def rips_h1(points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
     """Rips diagrams of the lengths below ``cutoff``, compared in float64."""
     from flash_ph.automatic import diagrams
 
-    return diagrams(Rips, points, squared(cutoff), max_dim)
+    limit = squared(cutoff)
+    if max_dim == 1 and cutoff < math.inf and limit == math.inf:
+        # Keep finite intent until diagrams chooses the schedule. Every
+        # squared distance between float32 inputs fits below this value.
+        limit = math.nextafter(math.inf, 0.)
+    return diagrams(Rips, points, limit, max_dim)

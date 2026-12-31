@@ -125,10 +125,13 @@ class InitialGraph(NamedTuple):
     graph: Graph | None
 
 
-def initial_graph(late: Late, *, prefer_prefix: bool = False) -> InitialGraph:
+def initial_graph(
+    late: Late, *, prefer_prefix: bool = False, first_pairs: int | None = None,
+) -> InitialGraph:
     """Limit of the first graph, all critical pairs from there on, and their squares.
 
     Also returns the sample of lengths, and the graph if there is one with this limit.
+    ``first_pairs`` overrides the target for this trial graph alone.
     With ``prefer_prefix`` keep a sampled limit even for a majority of the pairs.
     This changes only where the first search ends. All later critical pairs are kept.
     """
@@ -137,7 +140,9 @@ def initial_graph(late: Late, *, prefer_prefix: bool = False) -> InitialGraph:
     whole = InitialGraph(cutoff, none, none.new_empty(0, dtype=torch.float64), None, None)
     if n * (n - 1) // 2 <= TRIAL_PAIRS or not late.usable:
         return whole
-    lengths, first = LengthSample(late.points, cutoff), first_size(n)
+    floor = first_size(n)
+    first = floor if first_pairs is None else first_pairs
+    lengths = LengthSample(late.points, cutoff)
     every, start = lengths.every, lengths.quantile(first)
     if every <= 8 * first or start == cutoff:
         return whole
@@ -160,9 +165,11 @@ def initial_graph(late: Late, *, prefer_prefix: bool = False) -> InitialGraph:
 
     def edges_past(k):
         """Edges of a graph that reaches a little beyond the k-th last critical pair."""
+        # Use the ordinary floor to compare the cost of including outliers.
+        # The wider trial already sets a lower bound on the limit via start.
         if k > len(critical):
-            return first
-        return max(first, late.kind.further * lengths.count(float(square[critical[-k]])))
+            return floor
+        return max(floor, late.kind.further * lengths.count(float(square[critical[-k]])))
 
     # It has all critical pairs, unless leaving out the last ``few`` makes it much smaller.
     count = edges_past(1) if edges_past(1) <= 4 * edges_past(few) else edges_past(few)

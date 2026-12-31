@@ -342,9 +342,14 @@ edges often join an outlier or a distant cluster. For Rips with different length
 critical edges form the relative neighbourhood graph, and Koyama et al. count them to stop once
 all classes are dead.
 
-The first graph has about 24 edges per point, and at least 262,144. This needs at most 64
-coordinates, and 8 times as many pairs below the cutoff. Otherwise there is only one graph
-with all of them. Later critical edges are found without listing the pairs
+The trial graph normally targets 24 edges per point, with a minimum target of 262,144.
+For unbounded Rips through H1 on CUDA, a larger trial can avoid building and searching
+a second graph. With three varying coordinates, $2^{17}$ through $2^{20}$ distinct points,
+no removed outliers and room for twice the target, try 40 edges per point. If the larger
+attempt runs out of space or overflows, retry the ordinary schedule. Retain the original
+24-edge floor when comparing the cost of including distant pairs. Both schedules need
+at most 64 coordinates and more than eight times the target in pairs below the cutoff.
+Otherwise there is only one graph with all of them. Later critical edges are found without listing the pairs
 (Section 3.6). Then the limit is set a little behind the last one, unless leaving out the last
 $n / 64$ makes the graph much smaller. If classes are left at the limit, the triangles
 that end them are searched among later pairs. If that would take longer than a larger graph,
