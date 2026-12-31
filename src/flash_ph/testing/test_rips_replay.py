@@ -569,6 +569,9 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     limit = edges.squared(1.7)
     monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
     monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
+    # The stored forest and its exact projected columns use the original
+    # root choices, even when a small batch size would enable prechecking.
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
 
     def build():
         tiles = edges.near_tiles(x, limit)[0]
@@ -624,3 +627,54 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     full = h2._flow(ref, ends, z._replace(tree=table), cells)
     projected = replay._block(cache, cells, 8) - 1
     assert torch.equal(projected, full)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [1, 8])
+def test_cone_replay_with_changed_roots_and_chords(monkeypatch, trials):
+    x = cloud("sphere", 42, 3, 3)
+    radius = 1.7
+    limit = edges.squared(radius)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
+    monkeypatch.setattr(replay, "_BATCH", 31)
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
+    old, expected = replay._scan(copy(g))
+    assert (expected[:, 0] < 0).any()
+
+    screen = replay._residual_rows
+    certified = torch.zeros_like(old, dtype=torch.bool)
+
+    def observe(graph, rows, words, index):
+        left = screen(graph, rows, words, index)
+        certified[rows[:, 0]] = True
+        certified[left[:, 0]] = False
+        return left
+
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    with monkeypatch.context() as active:
+        active.setattr(replay, "_residual_rows", observe)
+        words, records = replay._scan(g)
+    assert torch.equal(words[~certified], old[~certified])
+    assert sorted(records.tolist()) == sorted(expected.tolist())
+
+    # Each displaced root is a link vertex. It must attach directly to
+    # the new apex by a strictly earlier edge, with no table refill.
+    prior = (old & replay._VERTEX_MASK) - 1
+    root, state = replay._parent_state(words.clone())
+    assert (root[certified] >= 0).all() and not state[certified, 1].any()
+    changed = (prior != root).nonzero()[:, 0]
+    assert len(changed) and certified[changed].all() and (prior[changed] >= 0).all()
+    rank = g.ranks(prior[changed], root[changed])
+    assert ((rank >= 0) & (rank < changed)).all()
+    empty = root.new_empty(0)
+    links = replay._Links(g, root, state, empty.long(), empty, empty)
+    cache = replay._Cache(links, g.degree)
+    keys = (changed << 17) | prior[changed].long()
+    assert torch.equal(cache.resolve(keys), root[changed])
+    assert cache.used == 0
+
+    ref = full_complex("rips", x, radius / 2, max_dim=2)
+    result = rips_persistence(x, radius, 2, backend="replay")
+    assert bars(result) == ref
