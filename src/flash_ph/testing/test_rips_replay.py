@@ -1,4 +1,5 @@
 """The opt-in parent replay path, including checks before global reduction."""
+from copy import copy
 import math
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import triton.language as tl
 from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.kernels.rips_replay import _invalid_faces
+from flash_ph.kernels.rips_h2 import _star
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
 
@@ -39,6 +41,541 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(root, roots)
     assert not state[:, 0].any()
     assert torch.equal(state[:, 1], -counts)
+
+
+@cuda
+@pytest.mark.parametrize("n", [2, 3, 7, 256, 257, 258, 259, 267])
+def test_cone_precheck_against_rank_prefix(n):
+    # Lots of equal lengths. The last inputs also straddle the two-byte
+    # bin boundary and the 256-position sweep boundary.
+    x = torch.arange(n, device="cuda", dtype=torch.float32)[:, None]
+    limit = edges.squared(float(n))
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    codes, unit = replay._cone_index(g)
+    assert unit == max(1, (len(g.length) + 32766) // 32767)
+    rows = g.rows((g.order < len(g.length)).nonzero()[:, 0])
+    assert torch.equal(g.near[g.ptr[rows[:, 1]] + rows[:, 3]], rows[:, 2])
+    words = g.order.new_full((len(g.length),), -1)
+    left = replay._residual_rows(g, rows, words, (codes, unit))
+    unresolved = set(left[:, 0].tolist())
+    assert len(left) == len(unresolved)
+    # An independent graph uses only the true endpoints in increasing rank.
+    seen = [set() for _ in range(n)]
+    for e, ((p, q), value) in enumerate(zip(g.endpoints[:len(words)].tolist(), words.tolist())):
+        if e in unresolved:
+            assert value == -1
+        else:
+            c = value - 1
+            link = seen[p] & seen[q]
+            assert c in link and link - {c} <= seen[c]
+        seen[p].add(q)
+        seen[q].add(p)
+    if n >= 7:
+        assert 0 < len(unresolved) < len(rows)
+
+
+@cuda
+def test_cone_rejects_a_square_and_a_late_obstruction():
+    # The first two anchor candidates in a square each miss a vertex.
+    # In the large link one obstruction is in the other sweep block.
+    for n in (4, 257):
+        order = [(p, x) for x in range(2, n + 2) for p in (0, 1)]
+        if n == 4:
+            order += [(2, 3), (3, 4), (4, 5), (5, 2)]
+        else:
+            order += [(2, x) for x in range(4, n + 2)]
+            order += [(3, x) for x in range(4, n + 2)]
+        e = len(order)
+        m = torch.full((n + 2, n + 2), math.inf)
+        for rank, (i, j) in enumerate(order + [(0, 1)]):
+            m[i, j] = m[j, i] = rank + 1
+        x = torch.arange(n + 2, device="cuda", dtype=torch.float32)[:, None]
+        m = m.cuda()
+        tiles = edges.near_tiles(x, float((n + 2) ** 2))[0]
+        g = rips_stream.build(tiles, x, lambda i, j: m[i, j])
+        row = g.order.new_tensor([[e, 0, 1, n]])
+        words = g.order.new_full((e + 1,), -1)
+        left = replay._residual_rows(g, row, words, replay._cone_index(g))
+        assert torch.equal(left, row) and int(words[e]) == -1
+
+
+def _ordered_cone_graph(n, prefix, tail=math.inf):
+    """A prescribed rank prefix. Keep the remaining marked pairs for the cutoff tests."""
+    x = torch.arange(n, dtype=torch.float32, device="cuda")[:, None]
+    weights = torch.full((n, n), float(tail), dtype=torch.float32)
+    for i, (u, v) in enumerate(prefix):
+        weights[u, v] = weights[v, u] = i + 1
+    weights = weights.cuda()
+    tiles = edges.near_tiles(x, float(n * n))[0]
+    return rips_stream.build(tiles, x, lambda i, j: weights[i, j])
+
+
+@cuda
+@pytest.mark.parametrize("swap", [False, True])
+def test_cone_at_reverse_search_boundary(monkeypatch, swap):
+    # The first two candidates on p are nonadjacent leaves. The true
+    # centre is last on p, outside the eight best original scores. On q
+    # it is the first or second candidate. Vertex 11 breaks the size tie.
+    p, q = int(swap), 1 - int(swap)
+    order = [(q, 11)] if swap else []
+    order.append((q, 10))
+    order.extend((u, v) for v in range(2, 10) for u in (p, q))
+    order.extend((v, 10) for v in range(2, 10))
+    order.extend([(p, 10), (p, q)])
+    e = len(order) - 1
+    g = _ordered_cone_graph(12, order)
+    row = g.rows((g.order == e).nonzero()[:, 0])
+    assert row.tolist() == [[e, p, q, 9]]
+    # The reverse match is at the lower bound or the last legal slot.
+    at = g.ptr[q] + (10 if swap else 9)
+    assert int(g.near_rank[at]) == e and int(g.near[at]) == p
+    assert int(g.ptr[q + 1] - at) == (1 if swap else 2)
+
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
+    before, baseline = replay._scan(copy(g))
+    assert int(before[e]) == ((7 << 17) | 3)
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    words, records = replay._scan(copy(g))
+    assert int(words[e]) == 11
+    assert sorted(records.tolist()) == sorted(baseline.tolist())
+    assert replay._witnesses(g, words)[e].tolist() == [e - 1, int(swap)]
+
+    # Every leaf gets the new centre as parent without a cache refill.
+    root, state = replay._parent_state(words)
+    empty = root.new_empty(0)
+    links = replay._Links(g, root, state, empty.long(), empty, empty)
+    cache = replay._Cache(links, 16)
+    leaves = torch.arange(2, 10, device=root.device)
+    assert cache.resolve((e << 17) | leaves).tolist() == [10] * 8
+    assert cache.used == 0
+
+    # A missing reverse match or an inconsistent endpoint must leave the
+    # decision untouched for the ordinary scan.
+    index = replay._cone_index(g)
+    for field in ("near_rank", "near"):
+        damaged = copy(g)
+        values = getattr(g, field).clone()
+        values[at] = e + 1 if field == "near_rank" else q
+        setattr(damaged, field, values)
+        out = root.new_full((e + 1,), -1)
+        assert torch.equal(replay._residual_rows(damaged, row, out, index), row)
+        assert int(out[e]) == -1
+
+
+@cuda
+def test_cone_rejects_equal_labels_including_bucket_zero():
+    # 66430 edges require bins of width three. The first two triangles
+    # close in the same bin as their incident edges. The last one closes
+    # just inside a new bin. Keep the rejected rows in their input order.
+    prefix = [(0, 2), (1, 2), (0, 1), (3, 5), (4, 5), (3, 4),
+              (6, 8), (7, 8), (9, 10), (6, 7)]
+    g = _ordered_cone_graph(365, prefix, tail=100.)
+    codes, unit = replay._cone_index(g)
+    assert len(g.length) == 66430 and unit == 3
+    assert int(codes.min()) >= 0 and int(codes.max()) < 1 << 30
+    rows = g.order.new_tensor([[5, 3, 4, 1], [9, 6, 7, 1], [2, 0, 1, 1]])
+    words = g.order.new_full((len(g.length),), -1)
+    left = replay._residual_rows(g, rows, words, (codes, unit))
+    assert torch.equal(left, rows[[0, 2]])
+    assert words[[2, 5, 9]].tolist() == [-1, -1, 9]
+
+
+@cuda
+def test_cone_missing_edge_and_allocation_failure(monkeypatch):
+    # Vertices 2 and 3 are earlier common neighbours of 01 but do not
+    # share a marked pair. The absent rank is clipped to the top code.
+    x = torch.tensor([[0., 0.], [1., 0.], [.5, .8], [.5, -.8]], device="cuda", dtype=torch.float32)
+    limit = edges.squared(1.01)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    assert len(g.order) == len(g.length) == 5
+    index = replay._cone_index(g)
+    assert int(index[0][g.ptr[0]]) >> 15 == 32767
+    row = g.rows((g.order == 4).nonzero()[:, 0])
+    out = g.order.new_full((5,), -1)
+    assert torch.equal(replay._residual_rows(g, row, out, index), row)
+    assert int(out[4]) == -1
+
+    expected, records = replay._scan(copy(g))
+
+    def fail(_):
+        raise torch.cuda.OutOfMemoryError("allocating the cone index")
+
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    monkeypatch.setattr(replay, "_cone_index", fail)
+    actual, retry = replay._scan(g)
+    assert torch.equal(actual, expected)
+    assert sorted(retry.tolist()) == sorted(records.tolist())
+
+
+@cuda
+def test_cone_empty_filtration_skips_index(monkeypatch):
+    g = _ordered_cone_graph(5, [])
+    assert len(g.order) and not len(g.length)
+    monkeypatch.setattr(replay, "_cone_index", lambda _: pytest.fail("empty index"))
+    words, records = replay._scan(g)
+    assert words.shape == (0,) and records.shape == (0, 3)
+    assert len(g.near_rank) == len(g.order) == 0
+
+
+def test_cone_screen_preserves_record_capacity(monkeypatch):
+    # Screening removes only rows that emit nothing. All the extra roots and
+    # chords in a full batch can come from the remaining quarter of its rows.
+    n = 1 << 20
+    g = SimpleNamespace(order=torch.arange(n, dtype=torch.int32), length=range(n),
+                        rows=lambda ids: ids, by_width=lambda rows: ())
+    monkeypatch.setattr(replay, "_residual_rows", lambda g, rows, words, index: rows[:n // 4])
+    capacities = []
+
+    def reserve(launch, columns, device, capacity, *, most):
+        capacities.append(capacity)
+        return torch.empty((0, columns), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(replay, "emit", reserve)
+    replay._scan_ranges(g, None)
+    replay._scan_ranges(g, object())
+    assert capacities == [n // 32, n // 32]
+
+
+@cuda
+def test_cone_rechecks_the_same_batch_after_too_many_records(monkeypatch):
+    # The first two four-vertex components each emit one extra root. The final
+    # link has only vertex 12, a candidate on the reverse side alone.
+    order = []
+    for i in (0, 4):
+        order.extend((u, v) for u in (i, i + 1) for v in (i + 2, i + 3))
+        order.append((i, i + 1))
+    order.extend([(8, 10), (8, 11), (8, 12), (9, 12), (9, 13), (9, 14), (8, 9)])
+    g = _ordered_cone_graph(15, order)
+    # Put the two records in opposite halves of the first true-edge batch.
+    g.order = g.order.sort().values
+    monkeypatch.setattr(replay, "_BATCH", len(order))
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    expected, records = replay._scan(copy(g))
+    assert len(records) == 2 and int(expected[-1]) == 13
+    screen = replay._residual_rows
+    decisions = []
+
+    def watch(graph, rows, words, index):
+        includes_last = (rows[:, 0] == len(order) - 1).any()
+        if includes_last:
+            words[-1] = -1
+        left = screen(graph, rows, words, index)
+        if includes_last:
+            assert not (left[:, 0] == len(order) - 1).any()
+            decisions.append(int(words[-1]))
+        return left
+
+    # TooMany from emit forces a split. The final edge must be
+    # certified twice without duplicating either root record.
+    monkeypatch.setattr(replay, "_RECORDS", 1)
+    monkeypatch.setattr(replay, "_residual_rows", watch)
+    actual, retry = replay._scan(g)
+    assert decisions == [13, 13]
+    assert torch.equal(actual, expected)
+    assert sorted(retry.tolist()) == sorted(records.tolist())
+
+
+@cuda
+@pytest.mark.parametrize("cone", [False, True])
+def test_cone_with_a_long_reverse_prefix(cone):
+    # Four common neighbours, followed by 29996 neighbours of the hub
+    # alone. The square's obstructions are in the last reverse block.
+    n = 30_002
+    order = [(0, v) for v in (2, 3, 4, 5)]
+    order.extend((1, v) for v in (4, 2, 3, 5))
+    order.extend((1, v) for v in range(6, n))
+    if cone:
+        order.extend([(2, 4), (3, 4), (4, 5)])
+    else:
+        order.extend([(2, 3), (3, 4), (4, 5), (2, 5)])
+    e = len(order)
+    order.append((0, 1))
+
+    # Pack just these edges, without allocating a quadratic weight matrix.
+    i, j = torch.tensor(order, dtype=torch.int32, device="cuda").T.contiguous()
+    tiles = edges._pack_pairs(n, i, j)
+    keys, ranks = (i.long() * n + j).sort()
+
+    def lengths(a, b):
+        return (ranks[torch.searchsorted(keys, a.long() * n + b)] + 1).float()
+
+    x = torch.arange(n, dtype=torch.float32, device="cuda")[:, None]
+    g = rips_stream.build(tiles, x, lengths)
+    row = g.rows((g.order == e).nonzero()[:, 0])
+    assert row.tolist() == [[e, 0, 1, 4]]
+    assert int(g.near_rank[g.ptr[1] + 30_000]) == e
+    words = g.order.new_full((e + 1,), -1)
+    left = replay._residual_rows(g, row, words, replay._cone_index(g))
+    if cone:
+        assert not len(left) and int(words[e]) == 5
+    else:
+        assert torch.equal(left, row) and int(words[e]) == -1
+
+
+@cuda
+@pytest.mark.parametrize("enabled", [False, True])
+def test_release_cone_storage_before_joining_outputs(monkeypatch, enabled):
+    import weakref
+
+    x = cloud("sphere", 75, 3, 19)
+    limit = edges.squared(1.55)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    codes, joins = [], []
+    allocate, merge = replay._cone_index, torch.cat
+
+    def keep_reference(graph):
+        data = allocate(graph)
+        codes.append(weakref.ref(data[0]))
+        return data
+
+    def join(pieces, *args, **kwargs):
+        if pieces and pieces[0].ndim == 2 and pieces[0].shape[1] == 3:
+            assert len(g.order) == len(g.near_rank) == 0
+            assert all(ref() is None for ref in codes)
+            joins.append(len(pieces))
+        return merge(pieces, *args, **kwargs)
+
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: enabled)
+    monkeypatch.setattr(replay, "_cone_index", keep_reference)
+    monkeypatch.setattr(replay, "_BATCH", 97)
+    monkeypatch.setattr(torch, "cat", join)
+    _, records = replay._scan(g)
+    assert bool(codes) == enabled and len(records) and len(joins) == 1
+
+
+@cuda
+def test_cone_precheck_retry_and_cutoff(monkeypatch):
+    x = cloud("sphere", 54, 3, 9)
+    limit = edges.squared(1.7)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    assert not replay._cone_budget(g)
+    words, records = replay._scan(copy(g))
+    monkeypatch.setattr(replay, "_BATCH", 73)
+    need = 4 * g.near.nbytes
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (need - 1, need))
+    assert not replay._cone_budget(g)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (need, need))
+    assert replay._cone_budget(g)
+    try_rows = replay._residual_rows
+    calls = []
+
+    def fail(*args):
+        calls.append(True)
+        if len(calls) == 2:
+            raise torch.cuda.OutOfMemoryError("after a partial screen")
+        return try_rows(*args)
+
+    monkeypatch.setattr(replay, "_residual_rows", fail)
+    actual, extra = replay._scan(g)
+    assert len(calls) == 2
+    assert torch.equal(words, actual)
+    assert sorted(records.tolist()) == sorted(extra.tolist())
+
+
+@cuda
+@pytest.mark.parametrize("seed", [0, 2, 7])
+def test_precheck_matches_all_simplices_with_ties(monkeypatch, seed):
+    x = torch.cartesian_prod(*(torch.arange(3, dtype=torch.float32) for _ in range(3)))
+    x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(seed))].cuda()
+    x = torch.cat((x, x[:2]))
+    screen = replay._residual_rows
+    counts = []
+
+    def observe(g, rows, words, index):
+        left = screen(g, rows, words, index)
+        counts.append(len(rows) - len(left))
+        return left
+
+    monkeypatch.setattr(replay, "_BATCH", 19)
+    monkeypatch.setattr(replay, "_SLOTS", 128)
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    monkeypatch.setattr(replay, "_residual_rows", observe)
+    for radius in [2.0, math.nextafter(2.0, math.inf)]:
+        counts.clear()
+        ref = full_complex("rips", x, radius / 2, max_dim=2)
+        assert bars(rips_persistence(x, radius, 2, backend="replay")) == ref
+        assert sum(counts) > 0
+
+
+@triton.jit
+def _seed_masks(ROW, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                OUT, WIDTH: tl.constexpr, LOOKUP: tl.constexpr, TRIALS: tl.constexpr):
+    lane = tl.arange(0, WIDTH)
+    _, _, _, _, _, _, _, _, _, hits = _star(
+        ROW, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks,
+        steps, None, None, LOOKUP, TRIALS, True)
+    tl.store(OUT + lane, hits)
+
+
+def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None, masks=None):
+    """Give the link of edge 01 an arbitrary simple graph in a fixed lane order."""
+    if reverse:
+        order = [(0, i) for i in range(2, size + 2)]
+        order += [(1, i) for i in range(size + 1, 1, -1)]
+    else:
+        order = [(p, i) for i in range(2, size + 2) for p in (0, 1)]
+    order += [(i + 2, j + 2) for i, j in link]
+    e = len(order)
+    weight = torch.full((size + 2, size + 2), math.inf)
+    for k, (i, j) in enumerate(order + [(0, 1)]):
+        weight[i, j] = weight[j, i] = k + 1
+    weight = weight.cuda()
+    x = torch.arange(size + 2, device="cuda", dtype=torch.float32)[:, None]
+    tiles = edges.near_tiles(x, float((size + 2) ** 2))[0]
+    build = rips_stream.build if lookup else graph.build
+    g = build(tiles, x, lambda i, j: weight[i, j])
+    rows = g.order.new_tensor([[e, 0, 1, size]])
+    group = g.order.new_zeros(1, dtype=torch.int64)
+    width = width or (256 if reverse else 64)
+    args = dict(WIDTH=width, LOOKUP=lookup, TRIALS=trials, num_warps=max(1, width // 128))
+
+    if masks is not None:
+        out = g.order.new_empty(width)
+        _seed_masks[(1,)](rows, g.near, g.near_rank, g.length, *g.lookup(), out, **args)
+        values = out.tolist()
+        assert {i: values[i] for i in masks} == masks
+
+    def run(certify, store):
+        roots = g.order.new_empty(e + 1)
+        faces = g.order.new_empty((e + 1, 2)) if store else None
+        spans = g.order.new_zeros((e + 1, 2)) if store else None
+        out = g.order.new_empty((size * size + 1, 3))
+        count = g.order.new_zeros(1, dtype=torch.int64)
+        replay.rips_h2.link_forest[(1,)](
+            group, rows, g.near, g.near_rank, g.length, *g.lookup(), faces, roots,
+            spans, out, count, len(out), CERTIFY=certify, **args)
+        assert int(count) <= len(out)
+        witness = (faces[e].tolist(), spans[e].tolist()) if store else None
+        return int(roots[e]), witness, out[:int(count)].tolist()
+
+    # One program gives deterministic order even for atomic appends.
+    stored = run(False, True)
+    packed = run(False, False)
+    assert run(True, True) == stored
+    assert run(True, False) == packed
+    return e, stored, packed
+
+
+@cuda
+@pytest.mark.parametrize("connected", [False, True])
+def test_connected_trial_neighbours(connected):
+    # Root 0 misses only 8. Of the tested neighbours of 8, centres 2
+    # and 3 are not adjacent. Centre 1 can connect them in the attachment.
+    link = [(0, j) for j in range(1, 10) if j != 8]
+    link += [(8, 1), (8, 2), (8, 3), (8, 9), (9, 2)]
+    if connected:
+        link += [(1, j) for j in range(2, 8)]
+    masks = {8: 0b1110 if connected else 0b0010, 9: 0b0101}
+    e, stored, packed = _link_scan(10, link, 8, masks=masks)
+    chords = [] if connected else [[~e, 10, 4], [~e, 10, 5]]
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 10, 3]] + chords)
+    assert packed == ((1 << 17) | 3, None, chords)
+
+
+@cuda
+def test_pending_trial_cannot_connect_its_own_attachment():
+    # The eighth trial wins. The first trial, still pending, sees 1 and 2.
+    # Their only other common neighbour is 7, which is not adjacent to 0.
+    link = [(7, j) for j in range(1, 9) if j != 7] + [(0, 1), (0, 2)]
+    masks = {0: 0b10, 7: 0b11111110, 8: 0b10000000}
+    e, stored, packed = _link_scan(9, link, 8, masks=masks)
+    chord = [~e, 2, 4]
+    assert stored == (9, ([14, 15], [0, 1]), [[e, 2, 3], chord])
+    assert packed == ((1 << 17) | 10, None, [chord])
+
+
+@cuda
+@pytest.mark.parametrize("extra", [False, True])
+def test_covered_neighbours_do_not_hide_another_component(extra):
+    # Centre 0 wins. Centre 1 covers every tested centre, including
+    # vertex 2 outside the winning star. Vertex 8 was never tested.
+    link = [(0, j) for j in range(1, 9) if j != 2] + [(1, j) for j in range(2, 8)]
+    if extra:
+        link.append((2, 8))
+    e, stored, packed = _link_scan(9, link, 8)
+    chords = [[~e, 4, 10]] if extra else []
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 4, 3]] + chords)
+    assert packed == ((1 << 17) | 3, None, chords)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [2, 4, 8])
+def test_certified_scan_matches_full_search(trials):
+    import random
+
+    rng = random.Random(3)
+    for n, density in [(9, 0.), (13, 1.), (17, .3), (33, .1), (37, .7), (40, .5)]:
+        link = [(i, j) for i in range(n) for j in range(i) if rng.random() < density]
+        _link_scan(n, link, trials)
+
+
+@cuda
+@pytest.mark.parametrize("connected", [False, True])
+@pytest.mark.parametrize("lookup", [True, False])
+def test_first_parent_outside_the_certified_set(connected, lookup):
+    # Trial scores decrease with lane, so the winner is 8 and 7 is
+    # a common centre. The first parent of 6 is the untested lane 0.
+    link = [(8, j) for j in range(8) if j != 6] + [(7, j) for j in range(1, 7)]
+    link.append((6, 0))
+    if connected:
+        link += [(6, 1), (0, 1)]
+    e, stored, packed = _link_scan(9, link, 8, reverse=True, lookup=lookup)
+    chords = [] if connected else [[~e, 8, 9]]
+    assert stored == (10, ([8, 9], [0, 1]), [[e, 8, 2]] + chords)
+    assert packed == ((1 << 17) | 11, None, chords)
+
+
+@cuda
+def test_certified_batches_keep_all_records(monkeypatch):
+    x = cloud("sphere", 310, 3, 42)
+    limit = edges.squared(1.6)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(replay, "_BATCH", 4096)
+    words, triples = replay._scan(copy(g))
+    sizes = set()
+    run = replay.rips_h2.link_forest.run
+
+    def original(*args, **kw):
+        if kw.pop("CERTIFY"):
+            sizes.add(kw["num_warps"])
+        return run(*args, **kw)
+
+    monkeypatch.setattr(replay.rips_h2.link_forest, "run", original)
+    expected, ordinary = replay._scan(g)
+    assert max(sizes) > 1 and len(triples)
+    assert torch.equal(words, expected)
+    assert sorted(triples.tolist()) == sorted(ordinary.tolist())
+
+
+@cuda
+def test_wide_reactivation_and_new_root():
+    # Lane 2016 has priority 63, before 1 and 2. It fails first, then
+    # beats 2 again as soon as 1 enters the forest. Without reactivation,
+    # 2 would attach to 7 first, changing the next chord. Lane 4 is isolated.
+    high = 2016
+    link = [(0, j) for j in range(3, 2047) if j not in (4, high)]
+    link += [(high, 1), (high, 2), (1, 5), (1, 6), (2, 7)]
+    e, stored, packed = _link_scan(2047, link, 8, width=2048)
+    parents = [[e, 3, 7], [e, high + 2, 3], [e, 4, 9], [e, 6, 6]]
+    chords = [[~e, 3, 8], [~e, 4, high + 2]]
+    assert stored == (2, ([0, 1], [0, 4]), parents + chords)
+    assert packed == ((4 << 17) | 3, None, chords + [[e, 6, 6]])
+
+
+@cuda
+def test_last_priority_carries_a_nonempty_mask():
+    # Centre 1 covers every sampled centre, but misses lane 8. The
+    # last lane lies outside the winning star and is adjacent to 1.
+    link = [(0, j) for j in range(1, 2047)]
+    link += [(1, j) for j in range(2, 2048) if j != 8]
+    e, stored, packed = _link_scan(2048, link, 8, width=2048)
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 2049, 3]])
+    assert packed == ((1 << 17) | 3, None, [])
 
 
 def test_replay_requires_cuda():
@@ -404,6 +941,9 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials, fit_all):
     limit = edges.squared(1.7)
     monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
     monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
+    # The stored forest and its exact projected columns use the original
+    # root choices, even when a small batch size would enable prechecking.
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
 
     def build():
         tiles = edges.near_tiles(x, limit)[0]
@@ -472,3 +1012,92 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials, fit_all):
     expected = (offsets[:, None] + full).flatten()
     projected = replay._project(cache, cells.repeat(copies, 1), replay._LAYER) - 1
     assert torch.equal(projected, expected)
+
+
+def _check_cone_projection(g, old, words, records, certified):
+    """Compare the new star with that same star in a stored forest."""
+    root, state = replay._parent_state(words.clone())
+    prior = (old & replay._VERTEX_MASK) - 1
+    changed = (root != prior).nonzero()[:, 0]
+    assert len(changed) and certified[changed].all() and (prior[changed] >= 0).all()
+    assert torch.equal(words[~certified], old[~certified])
+    assert (root[certified] >= 0).all() and not state[certified, 1].any()
+
+    # Independent of the precomputed codes and of the GPU rank lookup.
+    ends = g.ends(slice(len(root)))
+    seen = [dict() for _ in range(g.n)]
+    faces = replay._witnesses(g, words).tolist()
+    queries, expected = [], []
+    for e, ((p, q), accepted, c, swap) in enumerate(zip(
+            ends.tolist(), certified.tolist(), root.tolist(), (g.choice & 1).tolist())):
+        if accepted:
+            link = seen[p].keys() & seen[q].keys()
+            assert c in link and link - {c} <= seen[c].keys()
+            witness = [seen[p][c], seen[q][c]]
+            assert faces[e] == (witness[::-1] if swap else witness)
+            for v in sorted(link):
+                queries.append((e << 17) | v)
+                expected.append(c)
+        seen[p][q] = seen[q][p] = e
+
+    # A certified star never emits a root or a chord. In the stored
+    # reference keep all other ranges and their original numbering.
+    stored = rips_stream.search(copy(g), ends, len(ends) + 1)
+    assert torch.equal(prior, stored.root) and len(stored.cells)
+    start = stored.start.clone()
+    start[certified] = 0
+    assert torch.equal(start[:, 1], -state[:, 1])
+    reference = stored._replace(tree=stored.tree.restore(), root=root, start=start)
+
+    extra = records[records[:, 0] >= 0]
+    h2.number(g, ends, extra, torch.arange(len(extra), device=root.device), lambda a, *_: a)
+    keys, order = ((extra[:, 0].long() << 32) | extra[:, 1]).sort()
+    labels = extra[order, 2].contiguous()
+    mapping = torch.arange(1, len(extra) + 1, device=root.device, dtype=torch.int32)
+    cache = replay._Cache(replay._Links(g, root, state, keys, labels, mapping), g.degree)
+    assert cache.resolve(root.new_tensor(queries, dtype=torch.int64)).tolist() == expected
+    assert cache.used == 0
+
+    # Include a valid tetrahedron through every replaced root, even if
+    # the ordinary chord set would never query a given edge.
+    rank = g.ranks(prior[changed], root[changed])
+    assert ((rank >= 0) & (rank < changed)).all()
+    probes = torch.stack((changed.int(), prior[changed], root[changed]), dim=1)
+    cells = torch.cat((stored.cells, probes))
+    full = h2._flow(g, ends, reference, cells)
+    assert torch.equal(replay._block(cache, cells, 1 << 16) - 1, full)
+
+
+@cuda
+@pytest.mark.parametrize("trials", [1, 8])
+def test_cone_replay_with_changed_roots_and_chords(monkeypatch, trials):
+    x = cloud("sphere", 42, 3, 3)
+    radius = 1.7
+    limit = edges.squared(radius)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
+    monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
+    monkeypatch.setattr(replay, "_BATCH", 31)
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: False)
+    old, expected = replay._scan(copy(g))
+    assert (expected[:, 0] < 0).any()
+
+    screen = replay._residual_rows
+    certified = torch.zeros_like(old, dtype=torch.bool)
+
+    def observe(graph, rows, words, index):
+        left = screen(graph, rows, words, index)
+        certified[rows[:, 0]] = True
+        certified[left[:, 0]] = False
+        return left
+
+    monkeypatch.setattr(replay, "_cone_budget", lambda _: True)
+    with monkeypatch.context() as active:
+        active.setattr(replay, "_residual_rows", observe)
+        words, records = replay._scan(copy(g))
+    assert sorted(records.tolist()) == sorted(expected.tolist())
+    _check_cone_projection(g, old, words, records, certified)
+    ref = full_complex("rips", x, radius / 2, max_dim=2)
+    result = rips_persistence(x, radius, 2, backend="replay")
+    assert bars(result) == ref
