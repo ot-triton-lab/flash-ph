@@ -206,19 +206,28 @@ def _relative(sites, far, limit, dim):
 
 
 def separated(points, cutoff, max_dim, *, cech):
-    """Return the point index and extra diagrams, or None for the normal path."""
+    """Return cluster indices and extra diagrams, or None for the normal path."""
     n, d = points.shape
     if n < 2 or n > _MAX_POINTS or d > _MAX_AXES or not cutoff:
         return None
     x = points.detach().resolve_neg().cpu().numpy()
+    # Copies of the remote site can move the mean and leave the site
+    # inside the cluster box. Screen distinct locations, in input order.
+    # Compare raw words so that subnormals survive host flush-to-zero.
+    words = x.view(np.uint32).copy(order="C")
+    words[words == 0x80000000] = 0  # signed zeros coincide
+    keys = words.view(np.dtype((np.void, words.strides[0])))
+    _, first = np.unique(keys, return_index=True)
+    if len(first) < 2:
+        return None
+    first.sort()
+    if len(first) < n:
+        x = x[first]
     f = _candidate(x, cutoff, cech)
     if f is None:
         return None
     sites = [tuple(_units(int(v)) for v in row) for row in x.view(np.uint32)]
     point = sites.pop(f)
-    # The recursive cluster solve retains all the zero bars from copies.
-    if cech:
-        sites = list(dict.fromkeys(sites))
     far = [sum((a - b) ** 2 for a, b in zip(row, point)) for row in sites]
     # The box must fit in a ball strictly smaller than every incident edge's
     # diameter ball. Check again exactly before decomposing the filtration.
@@ -248,19 +257,22 @@ def separated(points, cutoff, max_dim, *, cech):
             if limit is None or m * limit[1] < limit[0]:
                 death = _grade(m if cech else 4 * m, 1)
         extra = [[(0, death)]] + [[] for _ in range(max_dim)]
-    return f, extra
+    return np.delete(first, f), extra
 
 
 def combine(points, split, solve):
-    f, extra = split
-    core = solve(torch.cat((points[:f], points[f + 1 :])))
+    keep, extra = split
+    core = solve(points.index_select(0, torch.as_tensor(keep, device=points.device)))
     for k, pairs in enumerate(extra):
         if not pairs:
             continue
         add = np.array(sorted(pairs), dtype=np.uint32).view(np.float32)
         added = torch.from_numpy(add).to(points.device)
         if k == 0:
-            core[k] = torch.cat((core[k][:-1], added, core[k][-1:]))
+            # Every copy merges at zero for positive cutoffs, including
+            # copies of the remote site. The final component stays open.
+            zeros = core[k].new_zeros((len(points) - len(keep) - 1, 2))
+            core[k] = torch.cat((zeros, core[k][:-1], added, core[k][-1:]))
         else:
             core[k] = torch.cat((core[k], added))
     return core
