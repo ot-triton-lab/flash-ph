@@ -6,7 +6,7 @@ import math
 import torch
 from torch import Tensor
 
-from flash_ph import certificates, edges, planner
+from flash_ph import _remote, certificates, edges, planner
 from flash_ph.boruvka import spanning_forest
 from flash_ph.edges import pair_squares
 from flash_ph.h1 import covered_diagrams, h0_h1, unbounded_rips_3d
@@ -105,6 +105,7 @@ def _solve(late: Late, max_dim: int, *, replay: bool, unbounded: bool,
 
 def diagrams(
     kind, points: Tensor, cutoff: float, max_dim: int = 1, *, replay=False, prefer_prefix=False,
+    input_cutoff: float | None = None,
 ) -> list[Tensor]:
     """Sorted diagrams, keeping only bars of positive length above H0.
 
@@ -121,6 +122,13 @@ def diagrams(
     h0[:repeats, 1] = 0
     if n - repeats < 2 or not cutoff:
         return [h0] + [h0[:0].clone() for _ in range(max_dim)]
+    # The host screen skipped large inputs. Retry only if deduplication
+    # crossed its limit, using the original cutoff before squaring.
+    if not replay and input_cutoff is not None and len(points) <= _remote._MAX_POINTS < n:
+        result = _remote.refine(points, input_cutoff, max_dim, cech=not kind.lune)
+        if result is not None:
+            h0[repeats:] = result[0]
+            return [h0, *result[1:]]
     unbounded = cutoff == math.inf
     # All squared values are below twice that of the diagonal of a box around the points.
     if not replay and cutoff < math.inf and cutoff > 4 * float(

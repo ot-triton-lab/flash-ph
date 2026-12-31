@@ -236,4 +236,4 @@ def rips_h1(points: Tensor, cutoff: float, max_dim: int = 1) -> list[Tensor]:
         # Keep finite intent until diagrams chooses the schedule. Every
         # squared distance between float32 inputs fits below this value.
         limit = math.nextafter(math.inf, 0.)
-    return diagrams(Rips, points, limit, max_dim)
+    return diagrams(Rips, points, limit, max_dim, input_cutoff=cutoff)

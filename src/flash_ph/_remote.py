@@ -205,22 +205,47 @@ def _relative(sites, far, limit, dim):
     return intervals
 
 
-def separated(points, cutoff, max_dim, *, cech):
-    """Return cluster indices and extra diagrams, or None for the normal path."""
-    n, d = points.shape
-    if n < 2 or n > _MAX_POINTS or d > _MAX_AXES or not cutoff:
-        return None
-    x = points.detach().resolve_neg().cpu().numpy()
-    # Copies of the remote site can move the mean and leave the site
-    # inside the cluster box. Screen distinct locations, in input order.
+def _first_rows(x):
+    """Indices of distinct locations in input order."""
     # Compare raw words so that subnormals survive host flush-to-zero.
     words = x.view(np.uint32).copy(order="C")
     words[words == 0x80000000] = 0  # signed zeros coincide
     keys = words.view(np.dtype((np.void, words.strides[0])))
     _, first = np.unique(keys, return_index=True)
-    if len(first) < 2:
-        return None
     first.sort()
+    return first
+
+
+def _cpu_sites(x):
+    """Find at most 128 representatives without sorting an entire large cloud."""
+    # Usually the first 129 rows already rule out the small-site path.
+    first = _first_rows(x[:_MAX_POINTS + 1])
+    if len(first) > _MAX_POINTS:
+        return None
+    block = 4096
+    for start in range(_MAX_POINTS + 1, len(x), block):
+        indices = np.concatenate((first, np.arange(start, min(start + block, len(x)))))
+        first = indices[_first_rows(x[indices])]
+        if len(first) > _MAX_POINTS:
+            return None
+    return first
+
+
+def separated(points, cutoff, max_dim, *, cech):
+    """Return cluster indices and extra diagrams, or None for the normal path."""
+    n, d = points.shape
+    if n < 2 or d > _MAX_AXES or not cutoff:
+        return None
+    # CUDA already removes duplicates before solving. Never copy a large
+    # input to the host here. Only CPU Rips needs to find representatives.
+    if n > _MAX_POINTS and (cech or points.device.type != "cpu"):
+        return None
+    x = points.detach().resolve_neg().cpu().numpy()
+    # Copies of the remote site can move the mean and leave the site
+    # inside the cluster box. Screen distinct locations, in input order.
+    first = _cpu_sites(x) if n > _MAX_POINTS else _first_rows(x)
+    if first is None or len(first) < 2:
+        return None
     if len(first) < n:
         x = x[first]
     f = _candidate(x, cutoff, cech)
@@ -276,3 +301,14 @@ def combine(points, split, solve):
         else:
             core[k] = torch.cat((core[k], added))
     return core
+
+
+def refine(points, cutoff, max_dim, *, cech):
+    """Solve a separated star and its cluster, or let the normal solver continue."""
+    split = separated(points, cutoff, max_dim, cech=cech)
+    if split is None:
+        return None
+    from flash_ph.persistence import cech_persistence, rips_persistence
+
+    solve = cech_persistence if cech else rips_persistence
+    return combine(points, split, lambda x: solve(x, cutoff, max_dim))
