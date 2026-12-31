@@ -151,18 +151,22 @@ def _cancel(terms, start, end, index):
 
 
 @njit(cache=True)
-def _sparse(keys, n):
+def _sparse(keys, n, limited=False):
     """Express ended births by older ones only when a triangle needs them.
 
     Each simplified sum is stored again, like the paths of a union-find. Returns None
-    if a sum gets too long. Everything is in one function because Numba passes arrays
-    to helpers slowly.
+    on exhausting storage or the optional budget for following links and saved sums.
+    No partial answer escapes and the caller can retry on the original keys.
+    Everything is in one function because Numba passes arrays to helpers slowly.
     """
     # parent[x] is 0 for the empty sum, x for an active birth, or another positive
     # birth for a singleton. A negative link points to a length and terms in pool.
     parent = np.arange(n + 1, dtype=np.int32)
     pivots = np.full(n, -1, np.int64)
-    pool = np.empty(min(_INT32_MAX, max(8192, 3 * len(keys))), np.int32)
+    # In a trial, allow one int32 per eight keys, clamped to 32 KiB–32 MiB.
+    room = min(1 << 23, len(keys) // 8) if limited else 3 * len(keys)
+    pool = np.empty(min(_INT32_MAX, max(8192, room)), np.int32)
+    charged, left = 0, n
     used = 1
     stack = np.empty((512, 4), np.int64)
     terms = np.empty(8192, np.int32)
@@ -174,6 +178,9 @@ def _sparse(keys, n):
         k = i
         while i < len(keys) and keys[i] >> 32 == t:
             i += 1
+
+        # The trial cannot spend the whole budget on the first few columns.
+        allowance = min(len(pool), 8192 + i)
 
         # Discard trailing zeros and equal pairs. An active largest term already
         # gives the pivot. Save its tail as is and simplify it only if needed.
@@ -190,6 +197,9 @@ def _sparse(keys, n):
             continue
         if parent[x] == x:
             pivots[x - 1] = t
+            left -= 1
+            if not left:
+                return pivots
             if end == k + 1:
                 parent[x] = 0
             elif end == k + 2:
@@ -219,6 +229,10 @@ def _sparse(keys, n):
                         # Compress a chain of singleton substitutions.
                         x = link
                         while parent[x] > 0 and parent[x] != x:
+                            if limited:
+                                charged += 1
+                                if charged > allowance:
+                                    return None
                             x = parent[x]
                         link = parent[x]
                         parent[v] = 0 if link == 0 else x
@@ -234,6 +248,11 @@ def _sparse(keys, n):
 
                 # Bypass the stack if the cached terms are all active or zero.
                 p = -np.int64(link)
+                if limited:
+                    # Charge the whole sum even if the fast path stops early.
+                    charged += pool[p]
+                    if charged > allowance:
+                        return None
                 if stop + pool[p] < len(terms):
                     saved = stop
                     for h in range(p + 1, p + 1 + pool[p]):
@@ -272,6 +291,9 @@ def _sparse(keys, n):
                     if terms[h] > x:
                         at, x = h, terms[h]
                 pivots[x - 1] = t
+                left -= 1
+                if not left:
+                    return pivots
                 stop -= 1
                 terms[at] = terms[stop]
             else:
@@ -303,8 +325,10 @@ def _sparse(keys, n):
 
 def _reduce(keys, n, dense=False):
     """Triangle that ends the class of each birth, or -1, from sorted keys."""
-    if not dense:
-        result = _sparse(keys, n)
+    # A long projection can contain mostly terms that have already vanished.
+    # Try sparse substitution before allocating a large bit matrix.
+    if not dense or 8192 <= n < _INT32_MAX:
+        result = _sparse(keys, n, dense)
         if result is not None:
             return result
     # A full table takes at most 32 MiB.

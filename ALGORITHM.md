@@ -313,6 +313,23 @@ simplified form, like a path in a union-find. If the sums get too long, reduced 
 as bits instead. Matrices with at most 8,192 births and 131,072 entries skip the passes on the
 GPU.
 
+Many terms in long columns can drop out immediately. The density test can also
+precede GPU elimination, so the CPU may receive a smaller matrix under the
+same dense classification. For a dense classification and $8192 \le n < 2^{31}-1$
+births at the CPU, the solver first tries sparse substitution with limits.
+For $m$ keys, the trial reserves
+$B = \max(8192,\min(2^{23},\lfloor m/8\rfloor))$ 32-bit slots for saved sums.
+The trial charges the full length of each requested sum and one per extra link followed
+on a singleton chain. The cumulative charge
+may reach at most $\min(B,8192+i)$ after reading $i$ input keys. If the trial hits a
+limit it discards all its local state and starts the bit reduction from the unchanged
+keys. Once every birth has a pivot, later columns cannot change any pair.
+
+The input scan, charged substitutions and copies of new or simplified sums take
+$O(m+B)$ work in total. Each new sum occupies fresh slots, and a rewritten sum fits
+in a previously charged range. The trial also initializes $O(n)$ storage for $n$
+births. These empirical limits exclude the work and memory of a possible restart.
+
 ### 3.5 Stopping early
 
 > If no H1 class is left at a limit $T$, and every later critical edge joins two components,
