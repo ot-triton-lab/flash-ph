@@ -836,26 +836,46 @@ publish the reconstructed range to subsequent kernels on the same stream.
 
 The scan can also reuse tests made while trying the roots. Let $T$ be the
 tested centres, including the winner $r$, and let $N[v]$ denote the closed
-neighbourhood using ranks below the current edge. Each lane remembers
-$B(v)=T\cap N[v]$.
-The set $U=\bigcap_{t\in T} B(t)$ is a clique inside $N[r]$. All its vertices
-are in the forest from the start. For the next unseen vertex $x$, let $A$
-be its neighbours already in the forest. Then $W=U\cap B(x)$ is a clique
-in $A$, since $x$ lies outside $N[r]$.
+neighbourhood using ranks below the current edge. Each lane first records
+$B(v)=T\cap N[v]$. The tested centres in the initial star are $S=B(r)$.
+The common centres $U=\bigcap_{s\in S} B(s)$ belong to $S$ since $r\in S$.
+One bitwise intersection computes both sets, using the winning lane for
+$S$ and all lanes in $S$ for $U$.
 
-Every $v$ in $A$ with $B(v)\cap W\ne\varnothing$ lies in the component of
-$W$. Test the remaining seen vertices first, along with failed insertions
-that may become eligible. If $W$ is nonempty and no remaining seen vertex
-is adjacent to $x$, then $A$ is nonempty and connected. The scan can insert
-$x$ without a chord and defer the first parent lookup to reconstruction.
-Otherwise recover the full attachment. If the first parent belongs to the
-certified subset, the search can start with that whole subset. Otherwise
-it starts from the first parent alone. Either choice reaches
-the same component, leaving the same first representative of every other
-component. An empty $W$ gives the ordinary search. The mask uses up to eight
-bits of information per lane during one search. It adds no persistent array.
-Rows with more than four positions per thread use the ordinary search to
-limit register pressure. A failed certificate can cost extra work.
+Initially seen vertices keep the mask $M(v)=S\cap B(v)$. For a vertex $x$
+outside the star, start with $D=S\cap B(x)$. If $D$ meets $U$, keep
+$M(x)=D$. A centre in $D\cap U$ connects every vertex of $D$ inside the
+attachment of $x$. Otherwise keep just the lowest set bit of $D$, or an
+empty mask if $D$ is empty. Thus each nonempty $M(x)$ is a connected
+subset of the neighbours of $x$ already in the forest. Each lane keeps
+its mask even after insertion, so $M(v)\subseteq N[v]$ throughout.
+
+Let $A$ be the neighbours of $x$ already in the forest. Every $v\in A$
+sharing a mask bit with $x$ belongs to the component of $M(x)$, since it
+equals or touches the centre named by that bit. Each centre of $M(x)$
+retains its own bit. Test the remaining seen vertices first, along with
+failed insertions that may become eligible. If $M(x)$ is nonempty and
+no remaining seen vertex is adjacent to $x$, then $A$ is nonempty and
+connected. The scan can insert $x$ without a chord and defer the first
+parent lookup to reconstruction. Otherwise recover the full attachment.
+If the first parent belongs to the certified subset, the search can
+start with that whole subset. Otherwise it starts from the first parent
+alone. Either choice reaches the same component, leaving the same first
+representative of every other component. An empty $M(x)$ gives the
+ordinary search. The mask uses up to eight bits per lane during one search
+and adds no persistent array. Rows with more than four positions per
+thread use the ordinary search to limit register pressure. A failed
+certificate can cost extra work.
+
+For a certified search of power-of-two width $W$, let $i<W$ be the
+lane's priority. Store $i$ for a fresh vertex, $W+i$ for a failed one,
+$2W$ for a seen one and $2W+1$ for nonmembers and padding, followed by eight low mask
+bits. The smallest pending priority is unique, so a single minimum
+selects the same vertex and its centre mask. Bit $W$ of the priority
+field distinguishes failed vertices. Clearing that bit on a neighbour
+of a newly inserted vertex restores its original priority. The component
+search likewise gives the frontier priority before the remaining
+vertices. These encodings exist only within a program.
 
 At most $2^{24}$ triples and as many index entries are cached. A miss
 rebuilds all exceptional parents on the requested edge. If a layer needs
