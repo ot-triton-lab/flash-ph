@@ -4,9 +4,12 @@ import math
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
+from flash_ph.kernels.rips_h2 import _star
 from flash_ph.rips_h1 import Rips
 from flash_ph.testing.reference import bars, cloud, full_complex
 
@@ -38,7 +41,17 @@ def test_parent_state_consumes_packed_words(monkeypatch):
     assert torch.equal(state[:, 1], -counts)
 
 
-def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None):
+@triton.jit
+def _seed_masks(ROW, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                OUT, WIDTH: tl.constexpr, LOOKUP: tl.constexpr, TRIALS: tl.constexpr):
+    lane = tl.arange(0, WIDTH)
+    _, _, _, _, _, _, _, _, _, hits = _star(
+        ROW, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks,
+        steps, None, None, LOOKUP, TRIALS, True)
+    tl.store(OUT + lane, hits)
+
+
+def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None, masks=None):
     """Give the link of edge 01 an arbitrary simple graph in a fixed lane order."""
     if reverse:
         order = [(0, i) for i in range(2, size + 2)]
@@ -60,6 +73,12 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None):
     width = width or (256 if reverse else 64)
     args = dict(WIDTH=width, LOOKUP=lookup, TRIALS=trials, num_warps=max(1, width // 128))
 
+    if masks is not None:
+        out = g.order.new_empty(width)
+        _seed_masks[(1,)](rows, g.near, g.near_rank, g.length, *g.lookup(), out, **args)
+        values = out.tolist()
+        assert {i: values[i] for i in masks} == masks
+
     def run(certify, store):
         roots = g.order.new_empty(e + 1)
         faces = g.order.new_empty((e + 1, 2)) if store else None
@@ -79,6 +98,34 @@ def _link_scan(size, link, trials, *, reverse=False, lookup=True, width=None):
     assert run(True, True) == stored
     assert run(True, False) == packed
     return e, stored, packed
+
+
+@cuda
+@pytest.mark.parametrize("connected", [False, True])
+def test_connected_trial_neighbours(connected):
+    # Root 0 misses only 8. Of the tested neighbours of 8, centres 2
+    # and 3 are not adjacent. Centre 1 can connect them in the attachment.
+    link = [(0, j) for j in range(1, 10) if j != 8]
+    link += [(8, 1), (8, 2), (8, 3), (8, 9), (9, 2)]
+    if connected:
+        link += [(1, j) for j in range(2, 8)]
+    masks = {8: 0b1110 if connected else 0b0010, 9: 0b0101}
+    e, stored, packed = _link_scan(10, link, 8, masks=masks)
+    chords = [] if connected else [[~e, 10, 4], [~e, 10, 5]]
+    assert stored == (2, ([0, 1], [0, 1]), [[e, 10, 3]] + chords)
+    assert packed == ((1 << 17) | 3, None, chords)
+
+
+@cuda
+def test_pending_trial_cannot_connect_its_own_attachment():
+    # The eighth trial wins. The first trial, still pending, sees 1 and 2.
+    # Their only other common neighbour is 7, which is not adjacent to 0.
+    link = [(7, j) for j in range(1, 9) if j != 7] + [(0, 1), (0, 2)]
+    masks = {0: 0b10, 7: 0b11111110, 8: 0b10000000}
+    e, stored, packed = _link_scan(9, link, 8, masks=masks)
+    chord = [~e, 2, 4]
+    assert stored == (9, ([14, 15], [0, 1]), [[e, 2, 3], chord])
+    assert packed == ((1 << 17) | 10, None, [chord])
 
 
 @cuda
