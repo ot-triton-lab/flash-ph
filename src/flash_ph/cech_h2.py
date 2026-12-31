@@ -14,6 +14,7 @@ have a parent. ALGORITHM.md has the proofs and the margins for rounding.
 from __future__ import annotations
 
 from itertools import combinations
+import math
 
 import torch
 from torch import Tensor
@@ -30,6 +31,14 @@ from flash_ph.late import emit
 # Limit temporary common-neighbour records. A whole edge fits in one batch:
 # each lane of bases can emit at most one record, and no edge is split.
 _MEMBERS = 1 << 26
+
+
+def _witnesses(graph: Graph, limit: float) -> int:
+    """Use two witnesses only on complete unbounded graphs in four or more dimensions."""
+    n, d = graph.points.shape
+    if limit == math.inf and 4 <= d <= 1 << 20 and 2 * len(graph.length) == n * (n - 1):
+        return 2
+    return 0
 
 
 def _exact(points) -> float:
@@ -54,6 +63,7 @@ def _exact(points) -> float:
 def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     """Parents of all triangles, and the tetrahedra with an empty ball."""
     E, d = len(graph.length), graph.points.shape[1]
+    witnesses = _witnesses(graph, limit)
     faces = ends.new_empty((size, 2))
     root = ends.new_empty(E)
     start = ends.new_zeros((E, 2))
@@ -94,9 +104,16 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
         capacity = len(order) * options["WIDTH"]
         members = ends.new_empty((capacity, 4))
         count = ends.new_zeros(1, dtype=torch.int64)
+        partner = ends.new_full((len(order),), -1) if witnesses else None
         kernels.bases[(len(order),)](
             order, rows, *args, members, count, capacity,
-            PROBE=False, SPACE=d == 3, enable_fp_fusion=False, **options)
+            PROBE=False, SPACE=d == 3, PARTNER=partner, enable_fp_fusion=False, **options)
+        if witnesses:
+            kernels.filter_bases[(len(order),)](
+                order, rows, partner, *lists, faces, root, start, span, members, E, WIDTH=64,
+                LOOKUP=options["LOOKUP"], WITNESSES=witnesses, num_warps=1,
+                enable_fp_fusion=False)
+        del partner
         members = members[:int(count)]
         at = (members[:, 0] >= 0).nonzero()[:, 0]
         if offset + len(at) >= 1 << 31:
@@ -113,7 +130,7 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
             for indices, config in launches:
                 kernels.grow[(len(indices),)](
                     indices, at, members, span, start, tree, root, ends, points, d,
-                    *lists, E, *out, enable_fp_fusion=False, **config)
+                    *lists, E, *out, FILTERED=witnesses > 0, enable_fp_fusion=False, **config)
 
         reserve = max(1 << 16, len(tree))
         tetra = emit(grow, 3, ends.device, reserve)
