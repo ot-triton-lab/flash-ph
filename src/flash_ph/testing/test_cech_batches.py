@@ -106,3 +106,69 @@ def test_grow_retries(monkeypatch):
     assert torch.equal(_by_owner(expected), _by_owner(actual))
     assert torch.equal(expected.cells, actual.cells)
     assert torch.equal(expected.value, actual.value)
+
+
+@pytest.mark.parametrize("cut,expected,lookup", [(math.inf, 2016, True), (12., 1608, False)])
+def test_spatial_probe_ties_and_padding(monkeypatch, cut, expected, lookup):
+    from flash_ph import h2
+
+    # Mark all pairs. A finite strict squared-diameter cut then leaves
+    # padding interleaved with real pairs, including ties exactly at 12.
+    axis = torch.arange(4, device="cuda", dtype=torch.float32)
+    x = torch.cartesian_prod(axis, axis, axis)
+    monkeypatch.setattr(graph, "_TABLE_BLOCKS", (1 << 14) if lookup else 0)
+    g = graph.build(planner.tiles(x, math.inf), x, lambda i, j: Cech.lengths(x, i, j, cut))
+    e = len(g.length)
+    assert e == expected and e > 24 * len(x) and len(g.order) == 2016
+    assert bool(len(g.table)) == lookup
+    ends = g.ends(slice(e))
+    tile = (g.order < e).nonzero()[:, 0]
+    assert not torch.equal(tile, g.place[:e])
+    if e < len(g.order):
+        assert (tile >= e).any()
+
+    # Force the pre-change length order only for the reference call.
+    rows = graph.Graph.rows
+    with monkeypatch.context() as m:
+        m.setattr(graph.Graph, "rows", lambda self, at: rows(self, self.place[:e]))
+        ref = cech_h2.search(g, ends, cut, e + 1)
+
+    monkeypatch.setattr(cech_h2, "_MEMBERS", 4096)
+    got = cech_h2.search(g, ends, cut, e + 1)
+    assert len(ref.tree) and len(ref.cells)
+    assert torch.equal(ref.start[:, 1], got.start[:, 1])
+    assert torch.equal(_by_owner(ref), _by_owner(got))
+    for a, b in ((ref.root, got.root), (ref.edges.faces[:e], got.edges.faces[:e]),
+                 (ref.edges.triangles, got.edges.triangles), (ref.edges.value, got.edges.value),
+                 (ref.cells, got.cells), (ref.value, got.value)):
+        assert torch.equal(a, b)
+    assert torch.equal(h2._flow(g, ends, ref, ref.cells), h2._flow(g, ends, got, got.cells))
+
+
+@pytest.mark.parametrize("kind,power,lookup", [
+    ("uniform", -80, False), ("uniform", 80, True),
+    ("near-grid", 0, True), ("sphere", 0, False),
+])
+def test_coordinate_probe_matches_full_lookup(monkeypatch, kind, power, lookup):
+    x = (cloud(kind, 103, 3, 43) * 2.0 ** power).contiguous()
+    monkeypatch.setattr(graph, "_TABLE_BLOCKS", (1 << 14) if lookup else 0)
+    cut = float((x.amax(0).double() - x.amin(0)).square().sum()) / 2
+    g = graph.build(planner.tiles(x, INF), x, lambda i, j: Cech.lengths(x, i, j, cut))
+    e = len(g.length)
+    assert 24 * len(x) < e <= len(g.order)
+    bounds = g.length.new_tensor([cut, cech_h2.margin(3)])
+
+    def probe(space):
+        rows = g.rows(g.place[:e])
+        faces = rows.new_empty((e, 2))
+        root = rows.new_empty(e)
+        cech_h2.kernels.bases[(e,)](
+            None, rows, g.near, g.near_rank, x, g.length, *g.lookup(), bounds,
+            faces, root, None, None, e, None, None, 0, WIDTH=32, PROBE=True,
+            LOOKUP=lookup, SPACE=space, num_warps=1, enable_fp_fusion=False)
+        return rows[:, 3], root, faces
+
+    widths, witnesses, faces = probe(False)
+    assert (widths < 0).any() and (widths >= 0).any()
+    for before, after in zip((widths, witnesses, faces), probe(True)):
+        assert torch.equal(before, after)

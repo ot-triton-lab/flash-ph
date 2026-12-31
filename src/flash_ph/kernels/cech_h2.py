@@ -118,6 +118,24 @@ def _blocked(X, p, q, s, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps, si
 
 
 @triton.jit
+def _probe3(X, p, q, x, valid, lane, L, LIMIT):
+    """Nominate one witness before looking up opposite edge ranks."""
+    # Same coordinate order and float64 arithmetic as pair_lengths.
+    # A miss costs a full scan. Only graph ranks and stored lengths
+    # in bases can actually settle the edge.
+    ax, ay, az = _vector(X, p, x)
+    bx, by, bz = _vector(X, q, x)
+    a = ax * ax + ay * ay + az * az
+    b = bx * bx + by * by + bz * bz
+    scale = 1. / L
+    _, g, f = _point(a * scale, b * scale)
+    eps = tl.load(LIMIT + 1)
+    wide = tl.minimum(0.5, tl.load(LIMIT) / L - 1)
+    possible = valid & (g < -eps) & (g * g - wide * f > 128 * eps)
+    return possible & (lane == tl.min(tl.where(possible, lane, 32), 0))
+
+
+@triton.jit
 def bases(
     ORDER, ROWS, NEAR, NEAR_RANK, X, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     LIMIT, FACES, ROOT, START, SPAN, size, OUT, COUNT, capacity,
@@ -145,6 +163,9 @@ def bases(
         offset = tl.where(lane < 32, lane, (lane - 32) * (length // 32))
     at = tl.load(PTR + p) + offset
     x = tl.load(NEAR + at, valid, 0)
+    if PROBE and SPACE:
+        tl.static_assert(WIDTH == 32)
+        valid = _probe3(X, p, q, x, valid, lane, tl.load(LENGTH + e), LIMIT)
     px = tl.load(NEAR_RANK + at, valid, 0)
     L = tl.load(LENGTH + e)
     scale = 1. / L
