@@ -475,6 +475,41 @@ ones can have very long boundaries. On a sphere, many of them surround it.
 For 20,000 points in the unit cube with 1.3 million edges and 318 million tetrahedra, 3,382
 chords remain, and H0, H1 and H2 take 20 ms on an A40.
 
+**Covering a three-dimensional box.** For a large unbounded Rips H2 request,
+the solver can try one graph before the ordinary growth loop. Let $\delta$
+bound the distance from every point in the bounding box to its nearest
+sample. For an edge $pq$ of length $L \ge 19\delta/8$ its earlier link
+is nonempty and connected. To see this, fix a sample within $\delta$ of
+the midpoint $m$. Both incident edges are strictly shorter than $L$.
+
+For any earlier common neighbour $x$, take the centre $z$ of the smallest
+ball containing $p,q,x$. If the angle at $x$ is at least a right angle,
+$z=m$. Otherwise it is the largest angle and at least 60 degrees. The
+circumradius is then at most $L/\sqrt{3}$. In both cases $z$ is in the
+triangle, $|z-m| \le L/\sqrt{12}$, and the segment $zm$ lies in the
+perpendicular bisector inside the box. Divide the segment into four
+equal parts. At each division point, including both ends, choose a sample
+within $\delta$, using the fixed sample at $m$. The distance to either
+endpoint $p,q$ is at most $L/\sqrt{3}+\delta<L$, and this also bounds
+the distance from $x$ to the first sample. Consecutive samples have
+distance at most $L/(4\sqrt{12})+2\delta<L$. Dropping repeated samples
+gives a path in the earlier link, even with ties.
+
+Consequently such an edge can neither join components nor create a new
+H1 or H2 class. For H2, a cycle uses an even number of triangles through
+$pq$. For each pair, a link path gives tetrahedra whose boundaries
+remove the pair, introducing only earlier triangles. Older classes
+can still die. The solver checks for one component and no surviving
+higher classes before returning.
+
+A host traversal encloses binary32 coordinates in integer grid cells.
+Each subbox needs a sample with an upper distance bound at all eight
+corners. Convexity gives the bound throughout the box. Binning and
+search budgets can only reject a certificate or enlarge the bound.
+The squared limit is rounded outwards. A loose or unavailable bound,
+excess edge count, allocation failure or surviving class leaves the
+ordinary unbounded solve available.
+
 **Stopping early.** Only an edge with a disconnected link can start an H2 class or end an H1
 class. If no later link is disconnected and no H2 class is left, the later critical edges
 complete all three diagrams. The search of Section 3.6 looks for such links. It also lists
