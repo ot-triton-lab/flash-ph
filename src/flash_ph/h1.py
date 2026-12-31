@@ -235,7 +235,22 @@ def _extend(
     return pairs
 
 
-def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
+def unbounded_rips_3d(late: Late) -> tuple[Tensor, Tensor]:
+    """Try a wider first graph to avoid having to search a second one."""
+    target = 40 * late.n
+    if (1 << 17 <= late.n <= 1 << 20 and late.usable
+            and 2 * target <= planner.edge_budget(late.points)):
+        try:
+            # The quantile can overshoot, especially on a large tie group.
+            # Keep any cached work for this attempt out of the fallback.
+            return h0_h1(late.until(late.cutoff), first_pairs=target)
+        except (MemoryError, OverflowError, torch.cuda.OutOfMemoryError):
+            # Leave the exception frame before retrying the ordinary plan.
+            pass
+    return h0_h1(late)
+
+
+def h0_h1(late: Late, *, first_pairs: int | None = None) -> tuple[Tensor, Tensor]:
     """Values at which components merge, ascending, and the unsorted H1 bars.
 
     ``late`` has the points and the cutoff, and searches pairs that a graph leaves out.
@@ -252,7 +267,10 @@ def h0_h1(late: Late) -> tuple[Tensor, Tensor]:
     - ``shortest``, the least square of the longest edge of a triangle by its value.
     """
     kind, cutoff = late.kind, late.cutoff
-    limit, tail, tail_square, lengths, graph = planner.initial_graph(late)
+    if first_pairs is None:
+        limit, tail, tail_square, lengths, graph = planner.initial_graph(late)
+    else:
+        limit, tail, tail_square, lengths, graph = planner.initial_graph(late, first_pairs=first_pairs)
     while True:
         graph = graph or planner.build_graph(kind, late.points, limit)
         E = len(graph.length)

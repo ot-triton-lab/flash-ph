@@ -9,7 +9,7 @@ from torch import Tensor
 from flash_ph import edges, planner
 from flash_ph.boruvka import spanning_forest
 from flash_ph.edges import pair_squares
-from flash_ph.h1 import h0_h1
+from flash_ph.h1 import h0_h1, unbounded_rips_3d
 from flash_ph.late import Late
 
 # Fewer points than this are inexpensive even with one distant point.
@@ -162,6 +162,8 @@ def diagrams(
             # Keep the caller's intent even when a large finite cutoff
             # was promoted to infinity or overflowed on squaring.
             merges, *found = h0_h1_h2(late, prefer_prefix=prefer_prefix)
+        elif max_dim and unbounded and kind.lune and late.d == 3 and points.is_cuda and not far:
+            merges, *found = unbounded_rips_3d(late)
         elif max_dim:
             merges, *found = h0_h1(late)
         else:
