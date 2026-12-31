@@ -98,11 +98,25 @@ def _entry(values, lane, at):
 
 
 @triton.jit
+def _position(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid,
+              LOOKUP: tl.constexpr, FULL_ROWS: tl.constexpr):
+    """Position of x in the row of vertex y. Its owner y is always a valid vertex."""
+    if FULL_ROWS:
+        # Every row contains 0,...,n-1 except for its owner. A marked pair
+        # beyond the cutoff has the same slot and sentinel as in locate.
+        at = tl.load(PTR + y) + x - (x > y).to(tl.int32)
+        hit = (x != y) & valid
+    else:
+        at, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x, valid, LOOKUP)
+    return at, hit
+
+
+@triton.jit
 def lens(
     ORDER, EDGES, SQUARE, NEAR, NEAR_RANK, NEAR_SQUARE, SQUARES, EXACT_SQUARE, TABLE, SIDES,
     PTR, NBR, RANK, blocks, steps, FACES, COUNT, OUT, CAPACITY, cut,
     WIDTH: tl.constexpr, CENTRAL: tl.constexpr, MOST: tl.constexpr, EXACT: tl.constexpr,
-    LOOKUP: tl.constexpr,
+    LOOKUP: tl.constexpr, FULL_ROWS: tl.constexpr,
 ):
     """Find an inner point and the needed triangles of one edge pq per program.
 
@@ -128,7 +142,7 @@ def lens(
     valid = lane < tl.load(row + 3)
     start = tl.load(PTR + p)
     x = tl.load(NEAR + start + lane, valid, 0)
-    place, hit = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, x, valid, LOOKUP)
+    place, hit = _position(TABLE, SIDES, PTR, NBR, blocks, steps, q, x, valid, LOOKUP, FULL_ROWS)
     b = tl.load(NEAR_SQUARE + start + lane, hit, _FAR)
     a = tl.load(SQUARES + place, hit, _FAR)
     total = a + b
@@ -153,7 +167,7 @@ def lens(
         code = tl.where(~exists | (low > L * (1 + _MARGIN)), -1, -3)
         todo = hit & (total >= L * (1 - _MARGIN))
     m = tl.load(NEAR + start + deepest, inside, 0)
-    place, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, m, inside, LOOKUP)
+    place, _ = _position(TABLE, SIDES, PTR, NBR, blocks, steps, q, m, inside, LOOKUP, FULL_ROWS)
     face = tl.load(NEAR_RANK + start + deepest, inside, 0)
     tl.store(FACES + 2 * e, tl.where(inside, face, code))
     face = tl.load(RANK + place, inside, 0)
@@ -186,13 +200,14 @@ def lens(
                 pick, third, _ = least(total, lane, free & (todo | (steps_left > 0)), todo)
             y = tl.load(NEAR + start + pick)
             by = tl.load(NEAR_SQUARE + start + pick)
-            place, _ = locate(TABLE, SIDES, PTR, NBR, blocks, steps, q, y, True, LOOKUP)
+            place, _ = _position(TABLE, SIDES, PTR, NBR, blocks, steps, q, y, True,
+                                 LOOKUP, FULL_ROWS)
             ay = tl.load(SQUARES + place)
             bally = _ball(L, ay, by, 0.0, UP=False)
             bound = bally * (1 - _MARGIN)
             other = hit & (lane != pick)
-            seen, near = locate(TABLE, SIDES, PTR, NBR, blocks, steps, y, x,
-                                other & (todo | third), LOOKUP)
+            seen, near = _position(TABLE, SIDES, PTR, NBR, blocks, steps, y, x,
+                                   other & (todo | third), LOOKUP, FULL_ROWS)
             h = tl.load(SQUARES + seen, near, 1.0)
             with_p = _ball(b, by, h, 0.0, UP=False)
             with_q = _ball(a, ay, h, 0.0, UP=False)
