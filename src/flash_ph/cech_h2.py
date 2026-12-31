@@ -66,9 +66,18 @@ def search(graph: Graph, ends: Tensor, limit: float, size: int) -> Search:
     if dense:
         # Start at the end with fewer earlier neighbours. The probe marks
         # settled edges with -1 and gives a safe scan width for the rest.
-        rows = graph.rows(graph.place[:E])
+        at = graph.place[:E]
+        if d == 3:
+            # Nearby programs can reuse the same points and lists in tile order.
+            # Marks outside the strict cutoff have ranks >= E, in arbitrary slots.
+            if len(graph.order) == E:
+                at = torch.arange(E, dtype=torch.int32, device=ends.device)
+            else:
+                at = (graph.order < E).nonzero()[:, 0].int()
+        rows = graph.rows(at)
+        del at
         kernels.bases[(E,)](
-            None, rows, *args, None, None, 0, SPACE=False, PROBE=True, WIDTH=32 if d == 3 else 64,
+            None, rows, *args, None, None, 0, SPACE=d == 3, PROBE=True, WIDTH=32 if d == 3 else 64,
             num_warps=1, LOOKUP=len(graph.table) > 0, enable_fp_fusion=False)
         rows = rows[rows[:, 3] >= 0]
     else:

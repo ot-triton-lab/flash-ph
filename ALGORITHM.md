@@ -660,7 +660,12 @@ all four weights are positive, and $4|h|^2 = P / D$. If not, the ball is that of
 
 1. A point with $g < 0$ and $g^2 > W f$ is inside all these balls, and settles $pq$. In dense
    graphs, one warp per edge first tries 32 near neighbours of $p$, or 64 with more than three
-   coordinates. This settles most edges.
+   coordinates. In three dimensions the warps visit edges in spatial tile order so nearby
+   searches can reuse points and lists. The original ranks still decide all ties. The warp
+   evaluates the inequality on coordinates in float64 and nominates the first passing point.
+   Only that point needs a lookup at $q$. The probe settles the edge only after verifying both
+   earlier ranks and repeating the test with stored lengths. Without a verified witness the
+   full search still follows.
 2. One program per other edge takes the common neighbours up to $4L/3$. Let $s$ be the point deepest
    in the ball of $pq$, and consider balls with neither $s$ nor $x$ inside. Write $A_s$ and $A_x$ for
    $A$ and $B$ of the points $s$ and $x$. If $A_s < 0$, and $x$ is on the sphere or $A_x < 0$, then $2h \cdot (A_s z_s + A_x z_x) \ge P$. This vector has
