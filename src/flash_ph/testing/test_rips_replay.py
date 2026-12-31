@@ -603,6 +603,50 @@ def test_certified_batches_keep_all_records(monkeypatch):
 
 
 @cuda
+def test_sm80_register_limit_preserves_batched_scan(monkeypatch):
+    """Exercise all three capped widths with the production batch size."""
+    if torch.cuda.get_device_capability() != (8, 0):
+        pytest.skip("Replay register limit requires SM80")
+    from triton.backends.nvidia.compiler import CUDAOptions
+
+    if "maxnreg" not in CUDAOptions.__dataclass_fields__:
+        pytest.skip("Compiler has no maxnreg option")
+    x = cloud("sphere", 2048, 3, 42)
+    limit = edges.squared(1.6)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    assert len(g.length) > replay._BATCH and replay._cap_registers(g)
+    run = replay.rips_h2.link_forest.run
+    seen = set()
+
+    def trace(*args, **kw):
+        if "maxnreg" in kw:
+            assert kw["CERTIFY"]
+            seen.add((kw["WIDTH"], kw["maxnreg"]))
+        return run(*args, **kw)
+
+    def scan():
+        # Bypass cone screening in both runs so all widths reach link_forest.
+        words, parts = replay._scan_ranges(g, None)
+        assert parts
+        # Atomic appends can arrive in any order. Keep multiplicity and pack
+        # both 17-bit vertices below the signed edge ID for a single sort.
+        e, x, y = torch.cat(parts).long().T
+        return words, ((e << 34) | (x << 17) | y).sort().values
+
+    monkeypatch.setattr(replay.rips_h2.link_forest, "run", trace)
+    words, records = scan()
+    assert seen == {(512, 64), (1024, 64), (2048, 64)}
+    seen.clear()
+    # Keep the same certified algorithm and change only the compiler option.
+    monkeypatch.setattr(replay, "_cap_registers", lambda graph: False)
+    expected, ordinary = scan()
+    assert not seen
+    assert torch.equal(words, expected)
+    assert torch.equal(records, ordinary)
+
+
+@cuda
 def test_wide_reactivation_and_new_root():
     # Lane 2016 has priority 63, before 1 and 2. It fails first, then
     # beats 2 again as soon as 1 enters the forest. Without reactivation,
