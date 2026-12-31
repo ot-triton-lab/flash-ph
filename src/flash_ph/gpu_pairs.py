@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS
+from flash_ph._limits import H2_TILE_ROWS as _TILE_ROWS, H2_VERTEX_BITS, H2_VERTEX_MASK
 from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import forest_death_ranks, spanning_forest
 from flash_ph.gpu_reduction import reduce_pairs, reduced_batches
@@ -64,9 +64,11 @@ class Boundaries:
 
     def streamed_tetrahedra(self, keys):
         # No dense triangle ranks. Each face has an ordered (edge, vertex) key.
-        e, w, x = keys >> 32, (keys >> 16).int() & 65535, keys.int() & 65535
+        e = keys >> (2 * H2_VERTEX_BITS)
+        w = (keys >> H2_VERTEX_BITS).int() & H2_VERTEX_MASK
+        x = keys.int() & H2_VERTEX_MASK
         other = self._other_faces(e, w, x)
-        return torch.cat(((keys >> 16)[:, None], _compact(other)), dim=1)
+        return torch.cat(((keys >> H2_VERTEX_BITS)[:, None], _compact(other)), dim=1)
 
     def vertices(self, dim, keys):
         if dim == 0:
@@ -141,7 +143,7 @@ def _h1_intervals(b, mst, first, batches):
 
 def _compact(tri):
     """Pack a (last edge, vertex) triangle in 46 bits, preserving its order."""
-    return ((tri >> 32) << 16) | (tri & 65535)
+    return ((tri >> 32) << H2_VERTEX_BITS) | (tri & H2_VERTEX_MASK)
 
 
 def _join(pieces):
@@ -183,7 +185,7 @@ def _stream_h2(b, links, first):
             for batch in component_batches(tets, missing, limit, 0, _BATCH, stream=True):
                 # Convert local ranks to stable (edge, w, x) identities before
                 # releasing the tile. The two vertex fields use 16 bits each.
-                yield (_compact(tri[batch >> 32]) << 16) | (batch & 65535)
+                yield (_compact(tri[batch >> 32]) << H2_VERTEX_BITS) | (batch & H2_VERTEX_MASK)
             pending = tri[missing]
             if pending.numel():
                 candidates.append(pending)
@@ -196,7 +198,7 @@ def _stream_h2(b, links, first):
     # The bidirectional CSR has int32 offsets, so E < 2**30. Together with
     # 16 vertex bits and up to 16 batch-index bits this fits signed int64.
     pivots = list(reduced_batches(
-        len(first) << 16, lookup, _coalesce(tetrahedra()), b.streamed_tetrahedra,
+        len(first) << H2_VERTEX_BITS, lookup, _coalesce(tetrahedra()), b.streamed_tetrahedra,
     ))
     return candidates, pivots
 
@@ -214,8 +216,8 @@ def _stream_intervals(b, links, mst, first):
     del pending, keep, killed
     deaths = torch.full_like(rows, -1)
     for low, keys in pivots:
-        deaths[torch.searchsorted(rows, low)] = keys >> 32
-    return [h1, _edge_intervals(b.filt.edge_dist, rows >> 16, deaths)]
+        deaths[torch.searchsorted(rows, low)] = keys >> (2 * H2_VERTEX_BITS)
+    return [h1, _edge_intervals(b.filt.edge_dist, rows >> H2_VERTEX_BITS, deaths)]
 
 
 def higher_intervals(filt: RipsFiltration, max_dim: int, mst: Tensor) -> list[Tensor]:

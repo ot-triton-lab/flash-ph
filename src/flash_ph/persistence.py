@@ -9,13 +9,13 @@ import torch
 from torch import Tensor
 
 from flash_ph import giotto
+from flash_ph._limits import H2_VERTEX_BITS as _VERTEX_PACK_BITS
 from flash_ph._results import SimplexPairs
 from flash_ph.boruvka import spanning_forest
 from flash_ph.rips import (
     RipsFiltration, _as_points, _edge_vertices, _validate_cutoff, rips_filtration, sorted_edges,
 )
 
-_VERTEX_PACK_BITS = 16
 _VALID_BACKENDS = ("auto", "gpu", "giotto", "replay")
 
 
@@ -31,7 +31,8 @@ def _prepare_rips_points(points, max_dim, *, auto=False):
     if max_dim == 2 and points.is_cuda and not auto and (
             points.shape[0] >= (1 << _VERTEX_PACK_BITS)):
         raise ValueError(
-            f"This CUDA H2 query requires n < {1 << _VERTEX_PACK_BITS} (16-bit vertex packing), "
+            f"This CUDA H2 query requires n < {1 << _VERTEX_PACK_BITS} "
+            f"({_VERTEX_PACK_BITS}-bit vertex packing), "
             f"got n={points.shape[0]}. Automatic diagrams of points on CUDA have no such limit."
         )
     return points
