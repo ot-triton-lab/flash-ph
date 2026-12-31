@@ -834,6 +834,55 @@ Each extra root is looked up by edge rank and opposite vertex to recover its
 original triangle number. Only after this step does a positive count
 publish the reconstructed range to subsequent kernels on the same stream.
 
+**A cone before the search.** For an edge $pq$ of rank $e$ orient the
+shorter earlier list at $p$. If $q$ is at position $d$, the link vertices
+are exactly positions $j<d$ whose vertex $v_j$ also has $qv_j$ of rank
+below $e$. Consider the first two neighbours $c_a=v_a$ as possible
+centres. Reuse one table over all edges oriented at $p$. At position $j$
+it stores a monotone label of the rank of $c_av_j$ for each anchor.
+With $u=\max(1,\lceil E/32767\rceil)$ use the rank divided by $u$ rounded
+down and capped at 32767. A diagonal entry has label zero. Rejected
+pairs and missing edges never compare strictly earlier than a true edge.
+
+Keep an anchor only if $a<d$ and its label at $d$ is strictly below
+$\lfloor e/u\rfloor$. Thus both edges to that centre are earlier than
+$pq$. Inspect the prefix in blocks. At $j$, form the set of remaining
+anchors whose label there could fail the test, including equal labels.
+One exact test of $qv_j$ suffices for all of them. If it is earlier, drop
+those anchors. An unresolved tie can reject a valid choice.
+
+If neither anchor survives and $d>0$, try the same test from $q$ using
+its own first two neighbours. The rank $e$ occurs exactly once in the
+incident list of $q$. By the orientation rule its position is at least
+$d$. Binary search the suffix starting there and check the rank and
+opposite vertex before using that slot. The two tests share the same
+table. Keep the earliest surviving anchor on the first successful side.
+An empty shorter prefix gives an empty link. All unresolved rows proceed
+to the ordinary scan.
+
+Any surviving centre $c$ cones the link. Match each simplex with longest
+edge $pq$ that omits $c$ to its coface obtained by adding $c$. Within this
+edge group every other downward step keeps $c$ or enters a strictly
+earlier group. Hence the matching is acyclic and respects every prefix.
+In particular, the boundary of an omitted tetrahedron $pqxy$ is the sum
+of the other four facet boundaries of $pqxyc$. Two are matched to
+triangles in the cone, and two are earlier. A decision word with root
+$c$ and count zero suffices for later queries. The edge remains in the
+graph. The ordinary scan also emits no chord or additional root on such
+a link. Whichever root it chooses, the initial closed star contains the
+apex, which belongs to every subsequent attachment and connects it.
+The shortcut can change roots, parent choices and intermediate columns
+while preserving all persistence intervals through H2.
+
+The table uses one word per directed candidate, $8M$ bytes. The precheck
+runs only above one batch of true edges when that storage is at most a
+quarter of driver-free device memory. Masks, compaction and the residual
+queue also use space. If PyTorch cannot allocate storage when building
+or using the table, the graph is still intact and the scan retries
+without the table. The table and the temporary edge order and neighbour
+ranks are released before joining the output parts. The index need not
+pay off if few large links have cones.
+
 The scan can also reuse tests made while trying the roots. Let $T$ be the
 tested centres, including the winner $r$, and let $N[v]$ denote the closed
 neighbourhood using ranks below the current edge. Each lane remembers

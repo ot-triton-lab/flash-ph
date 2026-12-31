@@ -78,6 +78,14 @@ use more memory when a stored forest is small. It runs on the input GPU
 with CPU reduction of residual rows. It does not schedule other GPUs
 or write checkpoints. See [the algorithm](ALGORITHM.md#reconstructing-link-parents).
 
+Above 1,048,576 true edges, Replay can test up to two possible cone
+vertices at each endpoint, starting with the shorter prefix. This may
+change the chosen forest. Both tests share a temporary index of eight
+bytes per candidate pair. The index can increase peak memory and is
+skipped if it would exceed a quarter of the available driver memory.
+If allocation fails while building or using the index, Replay retries
+without it. The retry still needs enough memory for the original scan.
+
 Use a finite cutoff and `max_dim=2`. Replay supports fewer than 131,072
 distinct points, fewer than 2^29 candidate pairs and graph degree below
 32,768, including candidates later excluded at the cutoff. Very sparse
