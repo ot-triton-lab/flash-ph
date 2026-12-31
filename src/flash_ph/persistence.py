@@ -98,8 +98,9 @@ def rips_persistence(
     -----
     - Diagrams are computed without autograd, including for gradient-tracked inputs.
     - Coefficients: Z/2Z
-    - Metric: Euclidean, computed in float64 from float32 coordinates and
-      rounded once to float32
+    - Metric: Euclidean, computed in float64 from float32 coordinates.
+      For small clouds with a distant point, auto may refine the displayed
+      merge length on the host. Cutoff tests still use float64 lengths.
     - Filtration: strict ``< max_edge_length``
     - Output: ``(birth, death)`` float32, ``inf`` for essential features
     """
@@ -129,6 +130,13 @@ def rips_persistence(
             torch.empty(0, 2, dtype=torch.float32, device=device)
             for _ in range(max_dim)
         ]
+
+    if backend == "auto":
+        from flash_ph._remote import combine, separated
+
+        split = separated(points, max_edge_length, max_dim, cech=False)
+        if split is not None:
+            return combine(points, split, lambda x: rips_persistence(x, max_edge_length, max_dim))
 
     if backend == "replay":
         from flash_ph.automatic import diagrams
@@ -205,7 +213,9 @@ def cech_persistence(
     Without a radius, or with a large one, the shortest pairs usually suffice for H1.
     H2 needs all pairs up to its last death, and lists of their common neighbours.
 
-    Squared lengths are float64 sums. Values that differ by less than their rounding
+    For small clouds with one very distant point, the solver can compute its
+    incident events on the host with integer arithmetic near a rounding boundary.
+    Other squared lengths use float64. Values that differ by less than their rounding
     error may change their order, also with the cutoff.
     """
     radius = _validate_cutoff(max_radius, "max_radius")
@@ -213,6 +223,12 @@ def cech_persistence(
     points = _as_points(points)
     if not points.is_cuda:
         raise RuntimeError("cech_persistence requires CUDA, please move the points there")
+    from flash_ph._remote import combine, separated
+
+    split = separated(points, radius, max_dim, cech=True)
+    if split is not None:
+        return combine(points, split, lambda x: cech_persistence(x, radius, max_dim))
+
     from flash_ph.cech import Cech
     from flash_ph.automatic import diagrams
 
