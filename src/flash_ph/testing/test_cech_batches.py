@@ -185,6 +185,7 @@ def _two_witness_cloud():
 @pytest.mark.parametrize("near_midpoint", [False, True])
 def test_two_witness_base_and_rounding_veto(monkeypatch, lookup, near_midpoint):
     """Remove the first base if safe. It still witnesses the surviving base."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
     x = _two_witness_cloud()
     if near_midpoint:
         # The face and its outward error bound straddle a float32 radius midpoint.
@@ -211,8 +212,9 @@ def test_two_witness_base_and_rounding_veto(monkeypatch, lookup, near_midpoint):
 
 
 def test_dense_two_witness_probe_and_fallback(monkeypatch):
-    """A complete 50-point graph enters the dense probe before the split filter."""
-    x = torch.cat((_two_witness_cloud(), 3 + cloud("uniform", 44, 4, 480)))
+    """Exercise the actual crossover as well as the dense public path."""
+    x = torch.cat((_two_witness_cloud(), 3 + cloud("uniform", 250, 4, 480)))
+    assert cech_h2._witnesses(planner.build_graph(Cech, x[:-1], INF), INF) == 0
     g = planner.build_graph(Cech, x, INF)
     E = len(g.length)
     ends = g.ends(slice(E))
@@ -224,7 +226,7 @@ def test_dense_two_witness_probe_and_fallback(monkeypatch):
         m.setattr(cech_h2, "_witnesses", lambda *args: 0)
         old = cech_h2.search(g, ends, INF, E + 1)
         expected = cech_persistence(x, INF, 2)
-    monkeypatch.setattr(cech_h2, "_MEMBERS", 4096)
+    monkeypatch.setattr(cech_h2, "_MEMBERS", 1 << 18)
     new = cech_h2.search(g, ends, INF, E + 1)
     _by_owner(new)
     assert len(new.tree) < len(old.tree)
@@ -254,6 +256,7 @@ def _changed_parent_cloud():
 
 def test_two_witness_changed_projection(monkeypatch):
     """Triangle 012 switches from point 4 to the root 3 in the boundary of 0125."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
     from flash_ph import h2
 
     x = _changed_parent_cloud()
@@ -283,6 +286,7 @@ def test_two_witness_changed_projection(monkeypatch):
 
 def test_two_witness_offsets_in_one_batch(monkeypatch):
     """Remove a leading base and an entire edge before a surviving three-base edge."""
+    monkeypatch.setattr(cech_h2, "_FILTER_MIN", 4)
     pair, change = _two_witness_cloud(), _changed_parent_cloud()
     fork = pair.new_tensor([
         [-.5, 0, 0, 0], [.5, 0, 0, 0], [0, .8, 0, 0], [0, .3, .7, 0], [0, .3, -.7, 0],

@@ -690,8 +690,9 @@ edge use the same local list. Once the batch has finished, its parent records an
 tetrahedra are kept, the parent offsets advance by the number of bases in preceding
 batches, and the common-neighbour storage can be reused.
 
-**Two witnesses on complete graphs.** A separate pass runs when the current limit
-is infinite, all $n(n-1)/2$ squared lengths are finite and the number of retained
+**Two witnesses on complete graphs.** For at least 256 distinct points, a
+separate pass runs when the current limit is infinite, all $n(n-1)/2$ squared
+lengths are finite and the number of retained
 coordinates is between 4 and $2^{20}$ inclusive. The limit here is the internal
 one. A finite cutoff beyond the bounding-box test can already have been replaced
 by infinity. This pass can rule out all fourth points of a base $pqx$ at once.
@@ -727,7 +728,9 @@ $z_x$ and applying Cauchy–Schwarz gives the necessary inequality
 $$A^2\le (Uf-g^2)D.$$
 
 Consequently a strict violation puts a real witness inside every candidate
-ball. The convex combination only tests the inequality. The replacement in
+ball. This also covers a witness equal to $y$ on the candidate sphere.
+Its constraint then holds with equality. The convex combination only tests
+the inequality. The replacement in
 the boundary uses $s$ itself, which must also lie strictly inside the ball of
 $pqx$. This can change the parent and the projected columns. The argument
 under **Tetrahedra that can be left out** applies with either valid parent.
@@ -740,6 +743,19 @@ $A<-\max(\eta,2^{-18})$ and the same $8m$ triangle interior test as in step 5.
 Only then can either test exclude the base. For the pair also require
 $\eta<|Z|^2\le 1$, $D>\eta$ and $A<-\eta$ with the combined vector.
 In both tests exclusion requires $A^2>\max(Uf-g^2,0)D+\eta$.
+
+The slack is dimensionless. Treat the computed $\alpha$ as a proposed
+convex weight. Its accuracy as an optimizer is immaterial. For normalized
+sites on earlier edges, $f, |Z|^2, |C|$ are bounded by 0.751 allowing for
+roundoff. To check sensitivity, hold the height bound $U$ fixed and allow
+a perturbation of $2\delta$ in each of the right sides $g,G$ of the two
+projection constraints, with $\delta=512m$. This moves $A$ by at most
+$2(f+|C|)\delta<3.01\delta$. With $|A|<0.753$, $|g|<0.501$ and
+$D<0.565$, the change in the squared test is bounded by
+$3.01\delta(2|A|+3.01\delta)+2\delta(2|g|+2\delta)D<6\delta$.
+The remaining slack accommodates rounding of the normalized quantities
+and the cap. The cap denominator is at least 2.75 and the test avoids
+division by a near-zero determinant.
 
 For the original squared diameter $V$ of $pqx$, the float32 radii obtained
 from $V$ and $V(1+m)$ must agree and lie in $[2^{-125},2^{126}]$. Also
@@ -767,6 +783,7 @@ $m = (d + 8)\, 2^{-47}$, in units of $L$. That is 64 times the error of the floa
 | $pqx$ is so obtuse that it needs no search of its own | $64m$ |
 | $s$ is inside all balls on $pq$, or no ball on $pqx$ is left | $128m$ |
 | $s$ is inside the ball of a tetrahedron, which is left out | $256m$ |
+| Additional slack on the squared projection test for a complete graph | $8192m$ |
 
 They grow from the edge to the triangle and then to the tetrahedron, so that a
 tetrahedron is only left out if all triangles with the same ball have parents or drop out. If a

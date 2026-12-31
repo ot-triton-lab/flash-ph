@@ -31,12 +31,15 @@ from flash_ph.late import emit
 # Limit temporary common-neighbour records. A whole edge fits in one batch:
 # each lane of bases can emit at most one record, and no edge is split.
 _MEMBERS = 1 << 26
+# On small clouds the extra launch can cost more than the rows it removes.
+_FILTER_MIN = 256
 
 
 def _witnesses(graph: Graph, limit: float) -> int:
     """Use two witnesses only on complete unbounded graphs in four or more dimensions."""
     n, d = graph.points.shape
-    if limit == math.inf and 4 <= d <= 1 << 20 and 2 * len(graph.length) == n * (n - 1):
+    if (n >= _FILTER_MIN and limit == math.inf and 4 <= d <= 1 << 20
+            and 2 * len(graph.length) == n * (n - 1)):
         return 2
     return 0
 
