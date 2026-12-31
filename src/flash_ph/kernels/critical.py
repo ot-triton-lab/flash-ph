@@ -8,7 +8,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from flash_ph.kernels.late import least
+from flash_ph.kernels.late import least, neighbour_products, point_squares
 from flash_ph.kernels.tiles import append_rows, locate, lower_bound
 
 # The rank of a pair that is no edge.
@@ -27,27 +27,14 @@ def _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, valid, LOOKUP: tl.c
 @triton.jit
 def _squares(X, a, y, use, n, d):
     """Half the squared distances between a and the points y."""
-    total = tl.zeros([32], tl.float32)
-    for k in range(d):
-        axis = X + k.to(tl.int64) * n
-        delta = tl.load(axis + y, use, 0.0) - tl.load(axis + a)
-        total += delta * delta
+    total = point_squares(X, a, y, use, n, d)
     return tl.where(use, 0.5 * total, 0.0)
 
 
 @triton.jit
 def _products(X, a, x, on, b, y, use, n, d):
     """Inner products (x - a)(b - a) and (x - a)(y - a), and half of |x - a|^2."""
-    with_b = tl.zeros([32, 32], tl.float32)
-    with_y = tl.zeros([32, 32], tl.float32)
-    half = tl.zeros([32], tl.float32)
-    for k in range(d):
-        axis = X + k.to(tl.int64) * n
-        origin = tl.load(axis + a)
-        delta = tl.load(axis + x, on, 0.0) - origin
-        half += delta * delta
-        with_b += delta[:, None] * (tl.load(axis + b, use, 0.0) - origin)[None, :]
-        with_y += delta[:, None] * (tl.load(axis + y, use, 0.0) - origin)[None, :]
+    with_b, with_y, half = neighbour_products(X, a, x, on, b, use, n, d, y)
     return with_b, with_y, (0.5 * half)[:, None]
 
 
