@@ -210,13 +210,18 @@ quadratically. Neither the diagram API nor pair queries pay for this export.
 
 - **Exact** Vietoris-Rips and Čech persistent homology over Z/2Z.
 - **Euclidean metric** from float32 coordinates. Squared differences are summed in float64 and each length is rounded once to float32. It does not depend on the device or coordinate order, except for sums within float64 rounding error of a float32 rounding boundary or the cutoff.
-- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`). On CUDA, simplex queries and explicit diagram backends require n < 65536 for H2. For CPU H2 diagrams above 121,977 non-isolated vertices, the graph is split at articulation vertices. A larger individual block still requires a smaller cutoff unless it is a simple cycle. `cech_persistence` requires CUDA.
+- `max_dim` in {0, 1, 2}. H2 is opt-in (`max_dim=2`). On CUDA, simplex queries and the `gpu` and `giotto` backends require n < 65536 for H2. CPU diagrams can still exceed the giotto-ph simplex index range when many vertices have neighbours. `cech_persistence` requires CUDA.
 - **Strict filtration**: only simplices with diameter < `max_edge_length` are included.
 - **Output format**: list of `(K, 2)` float32 tensors of `(birth, death)` pairs. Essential features have `death = inf`.
 - **Inputs** must be real, finite NumPy arrays or PyTorch tensors of shape `(n, d)` with `d >= 1`. Coordinates are converted to float32 before distance calculations. Center large-offset float64 coordinates before conversion if float32 would round distinct points together. NumPy inputs move to CUDA when available.
 - **Autograd** is disabled for persistence queries. Tensors with `requires_grad=True` are accepted and the returned diagrams are detached.
 - **Cutoffs** accept nonnegative values, including positive infinity, and are compared with lengths in float64. A length just below the cutoff can equal it after rounding to float32. Lengths beyond the float32 range raise `OverflowError`. The threshold helpers retain float64 through their distance reductions, independently of the default PyTorch dtype.
 - **GPU (CUDA) required** for speed. CPU fallback is available but not the target use case.
+
+For CPU H2 diagrams with more than 121,977 non-isolated vertices, Flash-PH
+splits the final graph at articulation vertices. A block above that limit
+can still be processed when it has no triangles. A larger block with a
+triangle raises `OverflowError`. Try a smaller cutoff in that case.
 
 ## Choosing `max_edge_length`
 
