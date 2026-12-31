@@ -1018,7 +1018,8 @@ the vertex and 23 signed bits for its parent. If more than $2^{22}$ extra
 roots need complemented triangle IDs, the GPU widens the high byte to an
 int32 on restore, giving eight bytes per record.
 The batch offsets are accumulated as unsigned 32-bit indices. After H1,
-the solver releases its face array before restoring the packed parents.
+the solver releases its face array. It restores the packed parents only
+when both an H2 birth and a chord column remain for projection.
 Their offsets still refer to the original order, so a projected boundary
 can follow a parent from any batch. If the graph can still grow, the solver
 retains the neighbour lists needed for the late search.

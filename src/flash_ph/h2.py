@@ -155,7 +155,9 @@ def _reduce(graph: Graph, limit: float, late: Late, tail: Tensor, later: Tensor)
             graph.length = graph.length.new_empty(0)
             graph.near = ends.new_empty(0)
         search = search._replace(edges=search.edges._replace(faces=ends.new_empty(0)))
-        search = search._replace(tree=search.tree.restore())
+        # _killers never projects a column if either dimension is empty.
+        if len(births) and len(search.cells):
+            search = search._replace(tree=search.tree.restore())
 
     def columns(begin, end):
         boundary = _flow(graph, ends, search, search.cells[begin:end])
