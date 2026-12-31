@@ -1025,6 +1025,12 @@ integers. For $E$ true edges, $R$ extra roots and $C$ chords the data
 passed from scan to decode occupy $4E + 12(R+C)$ bytes before allocator
 overhead. This is only one part of device memory.
 
+On SM80, when there are more than $2^{20}$ true edges and Triton's CUDA
+backend supports a register limit, certified scan widths 512 through 2048
+use at most 64 registers per thread. At width 2048 this allows two 512-thread
+blocks to fit in the SM register file. The limit applies only to the scan.
+Both passes retain their original neighbour order and root choices.
+
 The root gives both witness edges for H1. During pairing, the solver
 keeps the packed words and decodes roots a batch at a time. Once the
 witnesses have been released, only a solve with both H2 births and chords
