@@ -19,7 +19,7 @@ def reduce_columns(
     cofacet_offsets,        # (K+1,) int32
     cofacet_ranks,          # (total_cofacets,) int32
     skip_mask,              # (K,) bool — extended: apparent pairs already True
-    rank_to_filt,           # (total,) float32
+    rank_to_filt,           # (total,) float32 or None for all pairs
     cofacet_max_face_rank,  # (total,) int32 — precomputed by caller
     # Pre-populated hash map + pool from apparent pairs:
     pre_hm_keys, pre_hm_vals, pre_hm_cap,
@@ -42,9 +42,12 @@ def reduce_columns(
     100 XOR iterations.  When the budget is exceeded, it returns early with
     ``pool_ptr = -1`` as a timeout sentinel.
 
-    ``return_all_pairs`` retains zero-length pairs. Both modes raise on
+    With ``return_all_pairs`` the caller may omit the filtration table by
+    passing None. This mode keeps zero-length pairs. Both modes raise on
     capacity loss to prevent silently returning incorrect intervals.
     """
+    if rank_to_filt is None and not return_all_pairs:
+        raise ValueError("Filtering zero-length pairs requires filtration values")
     K = col_ranks.shape[0]
 
     # Returned slices retain their backing arrays until chunks are joined.
@@ -116,7 +119,8 @@ def reduce_columns(
             else:
                 raise MemoryError("Native reduction pivot pool exhausted")
 
-            if return_all_pairs or rank_to_filt[youngest_cof] > rank_to_filt[r_e]:
+            if (rank_to_filt is None or return_all_pairs
+                    or rank_to_filt[youngest_cof] > rank_to_filt[r_e]):
                 pair_births[n_pairs] = r_e
                 pair_deaths[n_pairs] = youngest_cof
                 n_pairs += 1
@@ -182,7 +186,8 @@ def reduce_columns(
             else:
                 raise MemoryError("Native reduction pivot pool exhausted")
 
-            if return_all_pairs or rank_to_filt[piv_rank] > rank_to_filt[r_e]:
+            if (rank_to_filt is None or return_all_pairs
+                    or rank_to_filt[piv_rank] > rank_to_filt[r_e]):
                 pair_births[n_pairs] = r_e
                 pair_deaths[n_pairs] = piv_rank
                 n_pairs += 1
