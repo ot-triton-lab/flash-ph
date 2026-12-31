@@ -3,7 +3,8 @@
 The scan retains a root and exception count per edge, additional roots (H1
 relations) and chords (H2 relations). Only a column that reaches an exception
 needs its link's parent table. Replay uses the same orientation, rank, width and
-insertion order. See ALGORITHM.md for the space and filtration constraints.
+insertion order. A dense one-byte rank index may accelerate larger scans
+when its temporary storage fits. See ALGORITHM.md for the memory limits.
 """
 from __future__ import annotations
 
@@ -42,7 +43,42 @@ def _check_layout(n: int, count: int, degree: int) -> None:
 
 def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
     """Save rank-indexed decision words and the unpaired roots and chords."""
+    result = None
+    if _index_fits(g):
+        try:
+            result = _batches(g, True)
+        except torch.cuda.OutOfMemoryError:
+            # A fitting index may still crowd out a wide batch. The ordered
+            # graph is untouched until _batches has completed the scan.
+            pass
+    words, parts = _batches(g, False) if result is None else result
+    g.order = g.near_rank = words.new_empty(0)
+    return words, torch.cat(parts) if parts else words.new_empty((0, 3))
+
+
+def _index_fits(g: CompactGraph) -> bool:
+    """Reserve at most a quarter of the available space for a transient index."""
+    if len(g.order) <= _BATCH or not len(g.length):
+        return False
+    n = g.n
+    size = n * triton.cdiv(n, 32) * 32
+    # Keep the extra allocation proportional to the compact graph even
+    # when the device has enough memory for a much larger dense matrix.
+    graph_bytes = sum(t.nbytes for t in (g.endpoints, g.length, g.ptr, g.rank, g.near,
+                                         g.near_rank, g.choice, g.table, g.sides, g.order))
+    # Cached PyTorch blocks are unavailable to the driver for local memory.
+    return size <= 2 * graph_bytes and size <= torch.cuda.mem_get_info(g.order.device)[0] // 4
+
+
+def _batches(g: CompactGraph, indexed: bool) -> tuple[Tensor, list[Tensor]]:
     words = g.order.new_empty(len(g.length))
+    codes, unit = None, 1
+    if indexed:
+        stride = triton.cdiv(g.n, 32) * 32
+        unit = triton.cdiv(len(words), 255)
+        codes = g.order.new_zeros((g.n, stride), dtype=torch.uint8)
+        rips_h2.index_ranks[(triton.cdiv(len(words), 256),)](
+            g.endpoints, codes, stride, unit, len(words), BLOCK=256)
     parts = []
     begin, batch = 0, _BATCH
     while begin < len(g.order):
@@ -53,6 +89,9 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
 
         def launch(*out):
             for order, options in launches:
+                # On wider rows the extra fields can spill to local memory.
+                if indexed and options["WIDTH"] <= 4 * 32 * options["num_warps"]:
+                    options.update(CODES=codes, unit=unit)
                 rips_h2.link_forest[(len(order),)](
                     order, rows, g.near, g.near_rank, g.length, *g.lookup(),
                     None, words, None, *out, TRIALS=rips_stream._ROOT_TRIALS, **options)
@@ -70,8 +109,7 @@ def _scan(g: CompactGraph) -> tuple[Tensor, Tensor]:
         del records, rows, launches
         begin = end
         batch = min(2 * batch, _BATCH)
-    g.order = g.near_rank = words.new_empty(0)
-    return words, torch.cat(parts) if parts else words.new_empty((0, 3))
+    return words, parts
 
 
 def _witnesses(g: CompactGraph, words: Tensor) -> Tensor:

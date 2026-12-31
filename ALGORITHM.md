@@ -825,6 +825,24 @@ reuses the packed words for roots. This avoids a separate root array and
 two state fields during H1, or $12E$ live bytes. A different stage may
 determine the peak of the whole solve.
 
+For scans of more than one batch, an optional temporary index assigns
+a byte to each ordered pair of vertices. Zero means that the pair is
+absent. For $E$ true edges let $u = \lceil E / 255 \rceil$. Rank $i$ has
+code $1+\lfloor i/u\rfloor$, at most 255. Comparing distinct nonzero
+codes gives the same strict order as comparing the ranks. Equal codes
+require the ordinary lookup. Root scoring still reads exact edge lengths.
+Membership still uses exact ranks. The filter speeds up tests for
+parents and chords while preserving their results.
+
+The index requires $32n\lceil n/32\rceil$ bytes. The scan considers it
+only when that size is at most twice the compact graph arrays and at
+most one quarter of driver-free memory. The latter leaves headroom for
+local memory and temporary arrays. These are heuristics. A PyTorch
+allocation failure during the indexed scan restarts the scan without
+the index. Driver launch errors propagate. Programs with more than
+four candidate positions per thread keep ordinary lookups. The index
+dies before witness decoding. It can raise the peak during the scan.
+
 The first scan and replay use
 the same ordered neighbours, edge orientation, program width, insertion
 order and parent selection. The traversal of attachment components emits

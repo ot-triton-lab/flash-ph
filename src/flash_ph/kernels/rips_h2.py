@@ -11,6 +11,32 @@ from flash_ph.kernels.late import least
 
 
 @triton.jit
+def index_ranks(ENDS, CODES, stride, unit, n, BLOCK: tl.constexpr):
+    """Write one coarse rank per direction. Zero denotes an absent edge."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    p = tl.load(ENDS + 2 * i, i < n, 0)
+    q = tl.load(ENDS + 2 * i + 1, i < n, 0)
+    code = 1 + i // unit
+    tl.store(CODES + p.to(tl.int64) * stride + q, code, i < n)
+    tl.store(CODES + q.to(tl.int64) * stride + p, code, i < n)
+
+
+@triton.jit
+def _earlier(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, on, LOOKUP: tl.constexpr,
+             e, CODES, unit):
+    """Test rank(y,x) < e exactly. Only edges in e's bin need a full lookup."""
+    if CODES is None:
+        return _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, on, LOOKUP) < e
+    else:
+        row = y.to(tl.int64) * (blocks * 32)
+        code = tl.load(CODES + row + x, on, 0).to(tl.int32)
+        cut = 1 + e // unit
+        same = on & (code == cut)
+        exact = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, x, same, LOOKUP)
+        return (on & (code != 0) & (code < cut)) | (same & (exact < e))
+
+
+@triton.jit
 def _pick(lane, first, second, WIDTH: tl.constexpr):
     """Pick a lane from first if possible, else second. Return it and which set won."""
     # Visit every 32nd point first. Consecutive points in spatial order
@@ -22,7 +48,7 @@ def _pick(lane, first, second, WIDTH: tl.constexpr):
 
 @triton.jit
 def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-          FACES, ROOT, LOOKUP: tl.constexpr, TRIALS: tl.constexpr):
+          FACES, ROOT, LOOKUP: tl.constexpr, TRIALS: tl.constexpr, CODES=None, unit=1):
     """Choose the root whose star leaves the fewest vertices to insert."""
     e = tl.load(row)
     q = tl.load(row + 2)
@@ -40,8 +66,8 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
     pick, some, _ = least(score, lane, member, member)
     pick = tl.where(some, pick, 0)
     root = tl.load(NEAR + start + pick, some, -1)
-    edge = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-                 tl.maximum(root, 0), v, member, LOOKUP) < e
+    edge = _earlier(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                    tl.maximum(root, 0), v, member, LOOKUP, e, CODES, unit)
     todo = member & (lane != pick) & ~edge
     count = tl.sum(todo.to(tl.int32), 0)
     initial = count
@@ -52,8 +78,8 @@ def _star(row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bloc
             which, found, _ = least(score, lane, available, available)
             which = tl.where(found, which, 0)
             candidate = tl.load(NEAR + start + which, found, 0)
-            covered = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-                            candidate, v, member & found, LOOKUP) < e
+            covered = _earlier(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                               candidate, v, member & found, LOOKUP, e, CODES, unit)
             rest = member & (lane != which) & ~covered
             missed = tl.sum(rest.to(tl.int32), 0)
             better = found & (missed < count)
@@ -96,13 +122,14 @@ def sample_roots(ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, bl
 
 @triton.jit
 def _insert(lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR, NBR, RANK,
-            blocks, steps, e, WIDTH: tl.constexpr, LOOKUP: tl.constexpr):
+            blocks, steps, e, WIDTH: tl.constexpr, LOOKUP: tl.constexpr, CODES=None, unit=1):
     """Identical vertex and parent choice for the first scan and every replay."""
     # Tried vertices have no neighbour in the forest. Inserting one
     # of their neighbours makes them eligible again.
     i, fresh = _pick(lane, todo & ~tried, todo, WIDTH)
     x = tl.load(NEAR + start + i)
-    joined = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, x, v, member, LOOKUP) < e
+    joined = _earlier(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                      x, v, member, LOOKUP, e, CODES, unit)
     rest = seen & joined
     at = tl.min(tl.where(rest, lane, WIDTH), 0)
     add = (at < WIDTH) | ~fresh
@@ -115,7 +142,7 @@ def _insert(lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR, 
 def link_forest(
     ORDER, ROWS, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
     FACES, ROOT, START, OUT, COUNT, capacity, WIDTH: tl.constexpr, LOOKUP: tl.constexpr,
-    TRIALS: tl.constexpr = 1,
+    TRIALS: tl.constexpr = 1, CODES=None, unit=1,
 ):
     """One edge pq per program. Grow a forest of its link from the first root.
 
@@ -131,7 +158,7 @@ def link_forest(
     row = ROWS + 4 * tl.load(ORDER + tl.program_id(0))
     e, start, v, member, todo, _, count, _, root = _star(
         row, lane, NEAR, NEAR_RANK, LENGTH, TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
-        FACES, ROOT, LOOKUP, TRIALS)
+        FACES, ROOT, LOOKUP, TRIALS, CODES, unit)
     if START is None:
         word = (count.to(tl.uint32) << 17) | (root + 1).to(tl.uint32)
         tl.store(ROOT + e, word.to(tl.int32, bitcast=True))
@@ -146,7 +173,7 @@ def link_forest(
         while left > 0:
             i, x, tried, rest, at, add, parent = _insert(
                 lane, start, v, member, seen, todo, tried, NEAR, TABLE, SIDES, PTR,
-                NBR, RANK, blocks, steps, e, WIDTH, LOOKUP)
+                NBR, RANK, blocks, steps, e, WIDTH, LOOKUP, CODES, unit)
             # One edge per component of the attachment. Along a path each
             # omitted edge is a sum of the retained edge and older edges,
             # modulo the boundaries of triangles on x.
@@ -162,7 +189,8 @@ def link_forest(
                         tl.store(OUT + 3 * chord, ~e)
                         tl.store(OUT + 3 * chord + 1, x)
                         tl.store(OUT + 3 * chord + 2, y)
-                near = _rank(TABLE, SIDES, PTR, NBR, RANK, blocks, steps, y, v, rest, LOOKUP) < e
+                near = _earlier(TABLE, SIDES, PTR, NBR, RANK, blocks, steps,
+                                y, v, rest, LOOKUP, e, CODES, unit)
                 front = (front | (rest & near)) & (lane != j)
                 rest = rest & ~front & (lane != j)
                 live = tl.max(rest.to(tl.int32), 0) > 0
