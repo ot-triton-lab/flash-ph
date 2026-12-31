@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flash_ph import edges, h2, rips_persistence, rips_replay as replay, rips_stream
+from flash_ph import edges, graph, h2, rips_persistence, rips_replay as replay, rips_stream
 from flash_ph._h1_pairs import killing_triangles
 from flash_ph.kernels.rips_replay import _invalid_faces
 from flash_ph.rips_h1 import Rips
@@ -44,6 +44,23 @@ def test_parent_state_consumes_packed_words(monkeypatch):
 def test_replay_requires_cuda():
     with pytest.raises(ValueError, match="CUDA"):
         rips_persistence(torch.zeros((2, 3)), 1, 2, backend="replay")
+
+
+@pytest.mark.parametrize("flag,message", [(1, "Incomplete"), (2, "Inconsistent"), (3, "Inconsistent")])
+def test_replay_retry_flags(monkeypatch, flag, message):
+    root = torch.zeros(1, dtype=torch.int32)
+    state = root.new_tensor([[0, -1]])
+    cache = replay._Cache(replay._Links(None, root, state, root.long(), root, root), 1)
+    flags = iter((1, flag))
+
+    def query(keys):
+        cache.bad.fill_(next(flags))
+        return root.new_full((len(keys),), replay._MISSING)
+
+    monkeypatch.setattr(cache, "_query", query)
+    monkeypatch.setattr(cache, "_fill", lambda *_: None)
+    with pytest.raises(RuntimeError, match=message):
+        cache.resolve(root.long())
 
 
 @pytest.mark.parametrize("width", [1, 4, 120])
@@ -246,10 +263,144 @@ def test_parent_state_only_for_projection(monkeypatch, closed):
 
 
 @cuda
-@pytest.mark.parametrize("trials", [1, 8])
-def test_reconstructed_parents_and_projection(monkeypatch, trials):
+def test_replay_widths_and_slots():
+    sizes = [0, 32767] + [x + d for x in graph._WIDTHS[:-1] for d in (-1, 0, 1)]
+    lengths = torch.tensor(sizes * 9, device="cuda", dtype=torch.int32)
+    n = len(lengths)
+    ids = torch.arange(n - 1, -1, -1, device="cuda", dtype=torch.int32)
+    choice = (2 * lengths + ((ids // len(sizes)) & 1)).short()
+    endpoints = torch.stack((ids, ids + 1), dim=1)
+    counts = ids % 7 + 1
+    ends = counts.cumsum(0, dtype=torch.int32)
+    state = ids.new_zeros((n, 2))
+    rows = ids.new_empty((n, 4))
+    kind = ids.new_empty(n, dtype=torch.uint8)
+    bins = ids.new_zeros(len(graph._WIDTHS) + 1)
+    replay.kernels.prepare[(triton.cdiv(n, 128),)](
+        ids, ends, choice, endpoints, state, rows, kind, bins, 77, n, N_WIDTHS=len(graph._WIDTHS), B=128)
+    assert torch.equal(state[ids, 0], 77 + ends - counts)
+    assert torch.equal(rows[:, 0], ids)
+    assert torch.equal(rows[:, 3], lengths[ids])
+    swap = (choice[ids].int() & 1) != 0
+    p, q = endpoints[ids].T
+    assert torch.equal(rows[:, 1], torch.where(swap, q, p))
+    assert torch.equal(rows[:, 2], torch.where(swap, p, q))
+    expected = torch.searchsorted(ids.new_tensor(graph._WIDTHS), lengths[ids])
+    assert torch.equal(kind.long(), expected)
+    assert torch.equal(bins.long(), expected.bincount(minlength=len(bins)))
+
+
+@cuda
+@pytest.mark.parametrize("unknown", [None, 256, 318])
+def test_replay_numbering_across_blocks(unknown):
+    # Exercise a sliced fill, two program boundaries and the final partial
+    # block. The missing key can precede an existing key or exceed the table.
+    start, total = 5, 319
+    i = torch.arange(total, device="cuda", dtype=torch.int32)
+    edge, vertex = (1 << 28) + i // 3, 90000 + i
+    roots = i.new_tensor([0, 64, 126, 127, 128, 129, 255, 256, 257, 318])
+    parent = vertex + 1
+    parent[roots] = vertex[roots]
+    tree = i.new_full((start + total + 7, 3), -17)
+    tree[start:start + total] = torch.stack((edge, vertex, parent), 1)
+    known = roots if unknown is None else roots[roots != unknown]
+    keys = (edge[known].long() << 32) | vertex[known]
+    labels = ~torch.arange(len(known), device=i.device, dtype=i.dtype)
+    expected = tree.clone()
+    expected[start + known, 2] = labels
+    status = i.new_zeros(2)
+    replay.kernels.number_roots[(triton.cdiv(total, 128),)](
+        tree[start:], keys, labels, status, total, len(keys), len(keys).bit_length(), B=128)
+    assert status.tolist() == [0, int(unknown is not None)]
+    assert torch.equal(tree, expected)
+
+
+@cuda
+@pytest.mark.parametrize("wrong_count", [False, True])
+def test_failed_replay_never_publishes_a_range(wrong_count):
+    # The last edge in an octahedron has a disconnected link. With no number
+    # for its second root even an otherwise successful replay must fail.
+    eye = torch.eye(3, device="cuda")
+    x = torch.cat((eye, -eye))
+    limit = edges.squared(2.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, records = replay._scan(g)
+    root, state = replay._parent_state(words)
+    e, v, _ = records[records[:, 0] >= 0][0]
+    key = (e.long() << 17) | v
+    if wrong_count:
+        state[e, 1] -= 1
+    empty = root[:0]
+    cache = replay._Cache(replay._Links(g, root, state, empty.long(), empty, empty), 4)
+    with pytest.raises(RuntimeError, match="disagrees" if wrong_count else "Unnumbered root"):
+        cache.resolve(key.repeat(129))
+    assert cache.n_live == cache.used == 0
+    assert (state[:, 1] <= 0).all()
+
+
+@pytest.fixture
+def octahedra_cache():
+    # Two disjoint octahedra give at least two disconnected links. Each has
+    # just one exceptional vertex, a second root with a known negative label.
+    eye = torch.eye(3, device="cuda")
+    octahedron = torch.cat((eye, -eye))
+    x = torch.cat((octahedron, octahedron + 8))
+    limit = edges.squared(2.)
+    tiles = edges.near_tiles(x, limit)[0]
+    g = rips_stream.build(tiles, x, lambda i, j: Rips.lengths(x, i, j, limit))
+    words, records = replay._scan(g)
+    root, state = replay._parent_state(words)
+    extra = records[records[:, 0] >= 0]
+    keys = ((extra[:, 0].long() << 32) | extra[:, 1]).sort().values
+    edge = keys >> 32
+    assert len(keys) >= 2 and (state[edge, 1] == -1).all()
+    labels = ~torch.arange(len(keys), device=x.device, dtype=torch.int32)
+    links = replay._Links(g, root, state, keys, labels, root[:0])
+    queries = (edge << 17) | (keys & replay._VERTEX_MASK)
+    return replay._Cache(links, len(keys)), queries, labels
+
+
+@cuda
+@pytest.mark.parametrize("sentinel", [False, True])
+@pytest.mark.parametrize("miss_at,flag", [(0, 2), (128, 3)])
+def test_corrupt_resident_with_cache_miss(octahedra_cache, sentinel, miss_at, flag):
+    cache, queries, labels = octahedra_cache
+    assert torch.equal(cache.resolve(queries[:1]), labels[:1])
+    cache.tree[0, 2] = replay._MISSING if sentinel else cache.links.root[queries[0] >> 17]
+    # An error dominates a miss within one program. A separate program
+    # reporting only the miss sets the low bit alongside the error bit.
+    batch = queries[:1].repeat(129)
+    batch[miss_at] = queries[-1]
+    with pytest.raises(RuntimeError, match="Inconsistent Rips H2 parent range"):
+        cache.resolve(batch)
+    assert int(cache.bad) == flag
+    assert cache.used == cache.n_live == 1
+
+
+@cuda
+def test_append_missing_links_then_reuse_resident_parents(octahedra_cache, monkeypatch):
+    cache, queries, labels = octahedra_cache
+    assert torch.equal(cache.resolve(queries[-1:]), labels[-1:])
+    assert cache.used == cache.n_live == 1
+    first = cache.tree[0].clone()
+    assert torch.equal(cache.resolve(queries), labels)
+    assert cache.used == cache.n_live == len(queries)
+    assert torch.equal(cache.tree[0], first)
+    assert cache.links.state[queries[0] >> 17, 0] == 1
+
+    def unexpected_fill(*args):
+        pytest.fail("A fully resident query tried to refill the cache")
+
+    monkeypatch.setattr(cache, "_fill", unexpected_fill)
+    assert torch.equal(cache.resolve(queries), labels)
+
+
+@cuda
+@pytest.mark.parametrize("trials,fit_all", [(1, False), (8, False), (1, True)])
+def test_reconstructed_parents_and_projection(monkeypatch, trials, fit_all):
     """Every stored exception, chord, H1 witness and projected column must match."""
-    x = cloud("sphere", 42, 3, 3)
+    x = cloud("sphere", 80 if fit_all else 42, 3, 3)
     limit = edges.squared(1.7)
     monkeypatch.setattr(rips_stream, "_ROOT_TRIALS", trials)
     monkeypatch.setattr(rips_stream, "_root_trials", lambda _: trials)
@@ -264,7 +415,7 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     assert isinstance(z.tree, rips_stream.HostForest) and len(z.cells)
     table = z.tree.restore()
     g = build()
-    monkeypatch.setattr(replay, "_BATCH", 31)
+    monkeypatch.setattr(replay, "_BATCH", 257 if fit_all else 31)
     words, records = replay._scan(g)
     decisions = words.clone()
     faces = replay._witnesses(g, words)
@@ -283,6 +434,8 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     if capacity > 1:
         with pytest.raises(MemoryError, match="parent cache"):
             replay._Cache(links, capacity - 1)
+    if fit_all:
+        capacity = int(z.start[:, 1].sum())
     cache = replay._Cache(links, capacity)
     # Decode by the stored unsigned offsets, not by replay insertion order.
     edge = torch.arange(len(root), device=x.device).repeat_interleave(z.start[:, 1].long())
@@ -294,6 +447,8 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     upper = high >> 1
     parent = ((low >> 16) & 65535) | ((upper - ((upper & 64) << 1)) << 16)
     assert torch.equal(cache.resolve((edge << 17) | vertex), parent)
+    if fit_all:
+        assert cache.used == capacity and cache.n_live > 256
     cache.clear()
     assert torch.equal(-state[:, 1], z.start[:, 1])
     assert not state[:, 0].any()
@@ -306,7 +461,7 @@ def test_reconstructed_parents_and_projection(monkeypatch, trials):
     cells = canonical(cells)
     assert torch.equal(cells, canonical(z.cells))
     full = h2._flow(ref, ends, z._replace(tree=table), cells)
-    projected = replay._block(cache, cells, 8) - 1
+    projected = replay._block(cache, cells, 1 << 18 if fit_all else 8) - 1
     assert torch.equal(projected, full)
     # Reserve faces and hits from several programs in a single layer. Equal
     # triangles in different local columns must survive independently.
